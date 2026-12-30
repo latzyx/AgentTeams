@@ -12,7 +12,7 @@ import (
 
 func (r *HumanReconciler) reconcileHumanManagerRooms(ctx context.Context, s *humanScope) error {
 	h := s.human
-	l1 := h.Spec.PermissionLevel == 1
+	l1 := h.Spec.PermissionLevel == 1 && !h.Suspended()
 	if !l1 && r.ManagerConfig != nil && len(h.Status.ManagerRooms) > 0 {
 		if err := r.ManagerConfig.UpdateManagerHumanAllowFrom(h.Status.MatrixUserID, false); err != nil {
 			return fmt.Errorf("update Manager Human access: %w", err)

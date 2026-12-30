@@ -20,7 +20,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
@@ -212,17 +211,9 @@ func storeAvatar(path string, data []byte) error {
 	}
 	defer os.Remove(f.Name())
 	// Match the owner of the shared directory for legacy Dashboard readers.
-	if os.Geteuid() == 0 {
-		info, statErr := os.Stat(dir)
-		if statErr != nil {
-			f.Close()
-			return statErr
-		}
-		owner := info.Sys().(*syscall.Stat_t)
-		if err = f.Chown(int(owner.Uid), int(owner.Gid)); err != nil {
-			f.Close()
-			return err
-		}
+	if err = inheritAvatarOwner(f, dir); err != nil {
+		f.Close()
+		return err
 	}
 	_, err = f.Write(data)
 	if closeErr := f.Close(); err != nil {

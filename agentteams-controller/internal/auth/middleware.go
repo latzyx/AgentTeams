@@ -48,6 +48,29 @@ func NewMiddleware(auth Authenticator, enricher IdentityEnricher, authz *Authori
 	}
 }
 
+type prefixedAuthenticator struct {
+	prefix             string
+	selected, fallback Authenticator
+}
+
+func (a prefixedAuthenticator) Authenticate(ctx context.Context, token string) (*CallerIdentity, error) {
+	if strings.HasPrefix(token, a.prefix) {
+		return a.selected.Authenticate(ctx, token)
+	}
+	return a.fallback.Authenticate(ctx, token)
+}
+
+// WithTokenPrefix dispatches a reserved class of tokens without ever sending
+// those credentials to TokenReview or the Matrix homeserver.
+func (m *Middleware) WithTokenPrefix(prefix string, selected Authenticator) *Middleware {
+	if m == nil || m.authenticator == nil {
+		return m
+	}
+	next := *m
+	next.authenticator = prefixedAuthenticator{prefix, selected, m.authenticator}
+	return &next
+}
+
 // Authenticate returns middleware that authenticates the caller and places
 // the CallerIdentity in the request context. No authorization is performed.
 func (m *Middleware) Authenticate(next http.Handler) http.Handler {

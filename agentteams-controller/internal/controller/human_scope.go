@@ -81,6 +81,9 @@ type humanRoomOrigin struct {
 // set and needs the origin to choose the room-state actor.
 func buildDesiredHumanRooms(ctx context.Context, c client.Client, h *v1beta1.Human) map[string]humanRoomOrigin {
 	desired := make(map[string]humanRoomOrigin)
+	if h.Suspended() {
+		return desired
+	}
 	if h.Spec.PermissionLevel == 1 {
 		for name, roomID := range h.Status.ManagerRooms {
 			var manager v1beta1.Manager

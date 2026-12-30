@@ -109,80 +109,89 @@ func (a *MatrixTokenAuthenticator) resolveHuman(ctx context.Context, userID stri
 			if h.Status.MatrixUserID != userID {
 				continue
 			}
-		} else if localpart == "" || h.Spec.EffectiveUsername(h.Name) != localpart {
+		} else if h.Spec.IdentitySource != nil || localpart == "" || h.Spec.EffectiveUsername(h.Name) != localpart {
 			continue
 		}
-		if !h.DeletionTimestamp.IsZero() {
-			return nil, fmt.Errorf("human %q is being deleted", h.Name)
-		}
-		switch h.Spec.PermissionLevel {
-		case 1:
-			if h.Status.MatrixUserID == "" {
-				return nil, fmt.Errorf("L1 human %q has no reconciled Matrix identity", h.Name)
-			}
-			return &CallerIdentity{Role: RoleAdmin, Username: h.Name, MatrixUserID: userID, HumanPermissionLevel: 1}, nil
-		case 2:
-			teams := make([]string, len(h.Spec.AccessibleTeams))
-			copy(teams, h.Spec.AccessibleTeams)
-			var memberships v1beta1.TeamList
-			if err := a.k8s.List(ctx, &memberships, client.InNamespace(a.namespace)); err != nil {
-				return nil, fmt.Errorf("list human teams: %w", err)
-			}
-			for _, team := range memberships.Items {
-				member := team.Spec.Admin != nil && team.Spec.Admin.Name == h.Name
-				for _, human := range team.Spec.HumanMembers {
-					if human.MatrixUserID != "" {
-						member = member || human.MatrixUserID == userID
-					} else {
-						member = member || human.Name == h.Name
-					}
-				}
-				if !member {
-					continue
-				}
-				found := false
-				for _, name := range teams {
-					found = found || name == team.Name
-				}
-				if !found {
-					teams = append(teams, team.Name)
-				}
-			}
-			// Capabilities are granted on the Human CR (#1220 §3). Only L2
-			// humans carry them — level-3 humans are rejected to their own
-			// branch below, and SA-based identities never pass through here
-			// (#1220 §5: team leaders never hold capabilities).
-			caps := make([]string, len(h.Spec.Capabilities))
-			copy(caps, h.Spec.Capabilities)
-			return &CallerIdentity{
-				MatrixUserID:         userID,
-				HumanPermissionLevel: h.Spec.PermissionLevel,
-				Role:                 RoleHuman,
-				Username:             h.Name,
-				Teams:                teams,
-				Capabilities:         caps,
-			}, nil
-		case 3:
-			// L3 (worker-scoped, #1220 §2/Q2): read-only access to exactly
-			// the assigned workers. Teams and capabilities are L2 fields
-			// and stay empty for L3 identities, whatever the CR carries —
-			// the level is the discriminator (low-privilege item E: no new
-			// Role value, AccessibleWorkers non-empty marks the L3 read
-			// leg).
-			workers := make([]string, len(h.Spec.AccessibleWorkers))
-			copy(workers, h.Spec.AccessibleWorkers)
-			return &CallerIdentity{
-				MatrixUserID:         userID,
-				HumanPermissionLevel: h.Spec.PermissionLevel,
-				Role:                 RoleHuman,
-				Username:             h.Name,
-				AccessibleWorkers:    workers,
-			}, nil
-		default:
-			return nil, fmt.Errorf("human %q has unsupported permissionLevel %d (1=admin, 2=team, 3=worker)", localpart, h.Spec.PermissionLevel)
-		}
+		return ResolveHumanIdentity(ctx, a.k8s, a.namespace, h, userID)
 	}
 	return nil, fmt.Errorf("no human with a supported permission level (1=admin, 2=team, 3=worker) matches matrix user %q", userID)
+}
+
+// ResolveHumanIdentity projects current permissions after the authenticator
+// has verified the subject. Session tokens never carry a copy of these grants.
+func ResolveHumanIdentity(ctx context.Context, reader client.Reader, namespace string, h *v1beta1.Human, userID string) (*CallerIdentity, error) {
+	if !h.DeletionTimestamp.IsZero() {
+		return nil, fmt.Errorf("human %q is being deleted", h.Name)
+	}
+	if h.Suspended() {
+		return nil, fmt.Errorf("human %q is suspended", h.Name)
+	}
+	switch h.Spec.PermissionLevel {
+	case 1:
+		if h.Status.MatrixUserID == "" {
+			return nil, fmt.Errorf("L1 human %q has no reconciled Matrix identity", h.Name)
+		}
+		return &CallerIdentity{Role: RoleAdmin, Username: h.Name, MatrixUserID: userID, HumanPermissionLevel: 1}, nil
+	case 2:
+		teams := make([]string, len(h.Spec.AccessibleTeams))
+		copy(teams, h.Spec.AccessibleTeams)
+		var memberships v1beta1.TeamList
+		if err := reader.List(ctx, &memberships, client.InNamespace(namespace)); err != nil {
+			return nil, fmt.Errorf("list human teams: %w", err)
+		}
+		for _, team := range memberships.Items {
+			member := team.Spec.Admin != nil && team.Spec.Admin.Name == h.Name
+			for _, human := range team.Spec.HumanMembers {
+				if human.MatrixUserID != "" {
+					member = member || human.MatrixUserID == userID
+				} else {
+					member = member || human.Name == h.Name
+				}
+			}
+			if !member {
+				continue
+			}
+			found := false
+			for _, name := range teams {
+				found = found || name == team.Name
+			}
+			if !found {
+				teams = append(teams, team.Name)
+			}
+		}
+		// Capabilities are granted on the Human CR (#1220 §3). Only L2
+		// humans carry them — level-3 humans are rejected to their own
+		// branch below, and SA-based identities never pass through here
+		// (#1220 §5: team leaders never hold capabilities).
+		caps := make([]string, len(h.Spec.Capabilities))
+		copy(caps, h.Spec.Capabilities)
+		return &CallerIdentity{
+			MatrixUserID:         userID,
+			HumanPermissionLevel: h.Spec.PermissionLevel,
+			Role:                 RoleHuman,
+			Username:             h.Name,
+			Teams:                teams,
+			Capabilities:         caps,
+		}, nil
+	case 3:
+		// L3 (worker-scoped, #1220 §2/Q2): read-only access to exactly
+		// the assigned workers. Teams and capabilities are L2 fields
+		// and stay empty for L3 identities, whatever the CR carries —
+		// the level is the discriminator (low-privilege item E: no new
+		// Role value, AccessibleWorkers non-empty marks the L3 read
+		// leg).
+		workers := make([]string, len(h.Spec.AccessibleWorkers))
+		copy(workers, h.Spec.AccessibleWorkers)
+		return &CallerIdentity{
+			MatrixUserID:         userID,
+			HumanPermissionLevel: h.Spec.PermissionLevel,
+			Role:                 RoleHuman,
+			Username:             h.Name,
+			AccessibleWorkers:    workers,
+		}, nil
+	default:
+		return nil, fmt.Errorf("human %q has unsupported permissionLevel %d (1=admin, 2=team, 3=worker)", h.Name, h.Spec.PermissionLevel)
+	}
 }
 
 func (a *MatrixTokenAuthenticator) getFromCache(key [32]byte) *cachedIdentity {
