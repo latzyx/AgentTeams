@@ -1,9 +1,26 @@
 # 企业微信接入与 Agent 发布
 
-这套可选功能由 Controller 提供。部署包含本分支改动的 Controller 镜像后，访问
-`https://agents.example.org/api/v1/enterprise/console/`。请将示例域名换成实际 HTTPS 入口，保留末尾斜线。
+在现有 AgentTeams 工作区 `https://agents.example.org/dashboard/` 使用企业功能。请将示例域名换成实际 HTTPS 入口。企业微信是工作区登录页中的一个选项，已有管理员账号仍可登录。
 
-管理员可以同步组织树、设置部门权限、撤销会话、管理 MCP 工具和发布版本。员工从「我的服务」访问获准调用的 Agent。现有 Dashboard 与 Matrix 客户端保留各自的登录方式。企业控制台的登录不会向浏览器签发 Matrix 密码或 AppService 凭据。
+| 工作区入口 | 功能 |
+|---|---|
+| 成员与团队 → 组织架构 | 查看完整组织树、预览同步、按主部门授权 |
+| 资产中心 → 版本与发布 | 管理 Endpoint、生产版本、回滚、调用密钥和访问范围 |
+| 资产中心 → MCP 工具授权 | 设置每个 Agent 能调用的工具 |
+| 观测与治理 → 登录会话 | 强制退出、撤销临时令牌 |
+| 工作台 → 我的服务 | 员工访问已授权服务，企微登录用户可签发短期令牌 |
+
+### 配套构建
+
+AgentTeams 和 agentteams-dashboard 各自使用 `feat/enterprise-capabilities` 分支。将两个仓库放在相邻目录。在 AgentTeams 目录执行以下命令，从配套的 Dashboard 分支构建镜像。将镜像名换成自己的仓库和版本。
+
+```bash
+AGENTTEAMS_UNIFIED_ENTRY=1 make build-dashboard \
+  DASHBOARD_CONTEXT=../agentteams-dashboard \
+  DASHBOARD_IMAGE=agentteams/agentteams-dashboard:enterprise
+```
+
+请部署两个分支各自构建的镜像。使用统一入口，把 `/dashboard/` 原样转发给 Dashboard，把 `/api/` 原样转发给 Controller。保留原始 Host 和 HTTPS 协议信息。Dashboard 使用默认的服务端会话模式，保持 `DASHBOARD_STATELESS` 和 `AGENTTEAMS_AUTH_DISABLED` 关闭。单实例 Dashboard 重启会要求重新登录。企业功能开关与企微密钥只配置在 Controller，Dashboard 通过 `/api/v1/enterprise/options` 判断哪些功能可用。
 
 ## 首次启用
 
@@ -28,7 +45,7 @@ kubectl -n apps create secret generic teams-wecom \
   --from-file=appSecret=/run/secrets/wecom/appSecret
 ```
 
-将以下配置合并到现有 values，保留原有服务地址、镜像仓库、存储和其他实例配置。`enterprise.origin` 只接受 HTTPS 源，可包含端口，不能带路径。Controller 镜像标签需指向本分支构建产物。
+将以下配置合并到现有 values，保留原有服务地址、镜像仓库、存储和其他实例配置。`enterprise.origin` 只接受 HTTPS 源，可包含端口，不能带路径。Controller 镜像和 `dashboard.image.repository`、`dashboard.image.tag` 分别指向两个分支的构建产物。
 
 ```yaml
 enterprise:
@@ -56,13 +73,13 @@ enterprise:
 
 ### 第一次同步与管理员
 
-1. 打开企业控制台，选择「使用现有 Controller 凭据」，使用已有 L1 管理员的 Controller Bearer 令牌。手动输入的令牌只保存在当前页面内存中。不要将集群管理员 kubeconfig、企微应用 Secret 或 Worker 密钥填入该处。
+1. 用已有 L1 管理员账号登录 Dashboard，展开「成员与团队」。工作区会沿用当前账号的 Controller 权限。
 2. 在「组织架构」点击「预览同步」。核对根部门、层级、在职人数和待停用人员。解决所有问题后点击「确认同步」。首次同步没有部门规则，普通新员工以 L3 创建，默认不授予 Worker。
 3. 点击部门后选择「部门授权」，选择一组团队或一组 Agent，重新预览并确认。团队对应 L2，指定 Worker 对应 L3。取消部门授权后，该部门回到无 Worker 授权的 L3。原有显式团队成员和团队管理关系由项目原有规则另行管理，调岗时应一起核对。
 4. 等待成员从「开通中」转为「在职」，即可使用企业微信登录。点姓名可查看完整组织路径、企业微信账号、权限级别和 Human 资源名。需要企微管理员时，使用现有管理员管理流程明确授予该 Human L1。没有任何部门或负责人会自动获得 L1。
-5. 另在「发布管理 → 访问设置」勾选允许调用生产 Endpoint 的主部门。团队和 Worker 的管理授权与生产接口调用权限分开设置。
+5. 另在「资产中心 → 版本与发布 → 访问设置」勾选允许调用生产 Endpoint 的主部门。团队和 Worker 的管理授权与生产接口调用权限分开设置。
 
-若已有管理员 Matrix 访问令牌，可直接用它访问控制台。Kubernetes 中也可使用已配置的管理员 ServiceAccount。仅在该账号已存在且你有权为其签发短期凭据时，使用以下方式验证管理员身份。请按实例配置调整命名空间、资源前缀和 `AGENTTEAMS_AUTH_AUDIENCE`，不要将令牌输出到共享日志。
+如需独立验证 Controller API，可使用已有管理员 Matrix 访问令牌。Kubernetes 中也可使用已配置的管理员 ServiceAccount。仅在该账号已存在且你有权为其签发短期凭据时，使用以下方式验证管理员身份。请按实例配置调整命名空间、资源前缀和 `AGENTTEAMS_AUTH_AUDIENCE`，不要将令牌输出到共享日志。
 
 ```bash
 BASE=https://agents.example.org/api/v1/enterprise
@@ -85,6 +102,8 @@ curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/me"
 - 提交时重新读取企微并核对预览版本。过期或并发修改会返回冲突。写入中断时保留待应用的规则和已成功写入的成员。重新预览剩余变更再确认即可。进程异常退出后最多等待 6 分钟再预览。同步没有跨多个 Human 的原子事务。
 
 ### 登录会话
+
+授权成功后 Controller 用有效期 60 秒的一次性 HttpOnly 票据将用户送回 `/dashboard/api/auth/wecom/`。Dashboard 服务端兑换票据，创建原有工作区会话。票据不能直接调用业务接口。浏览器不会收到 AppService 凭据或用户的长期 Matrix 令牌。管理员在「登录会话」撤销登录后，原登录的后续请求会被拒绝。
 
 浏览器会话使用 Secure、HttpOnly Cookie。登录时会复核企微账号状态及主部门。每次 API 验证会读取当前 Human，重新计算访问范围。企微登录后可在「我的服务」签发最多 30 分钟的 `ates_` 令牌，按本人权限调用 Controller 的 Bearer 接口。它不会延长登录时间，也不能用来签发下一枚令牌。退出浏览器会话会同时使派生令牌失效，管理员也可以单独撤销一枚令牌。
 
@@ -146,7 +165,7 @@ enterprise:
 
 ### 版本与调用
 
-1. 在「发布管理」新建 Endpoint，例如 `support`，填写 `v1.0.0`，选择目标，创建候选版本。名称以小写字母开头，最多 48 位。一个 Endpoint 最多保留 128 个不可覆盖的版本。
+1. 在「资产中心 → 版本与发布」新建 Endpoint，例如 `support`，填写 `v1.0.0`，选择目标，创建候选版本。名称以小写字母开头，最多 48 位。一个 Endpoint 最多保留 128 个不可覆盖的版本。
 2. 点击「发布」。只有健康检查成功后才切换新请求。发布 Worker 会验证网关配置及调用凭据。上线后可设置主部门、每个 Controller 实例的并发上限（默认 8，范围 1 至 256）和独立的系统调用密钥。上游自身的并发限制仍然有效。
 3. 在「我的服务」测试对话。系统集成使用单独的 `atep_` 密钥，签发后仅显示一次。密钥只适用于所属 Endpoint，有效期 1 至 365 天，最多 32 枚。请分应用签发，轮换完成后吊销旧密钥。
 4. 新版本上线后可一键回滚至上一个生产版本，或重新发布任意仍可用的历史版本。回滚只改变路由指向。Worker UID、域名、Spec，远程 URL、模型、健康检查或托管镜像摘要变化后，需要新版本。避免原地替换同一 URL 背后的代码。旧目标已删除或健康检查失败时不会切换。

@@ -131,6 +131,7 @@ type Dependencies struct {
 	Client                            client.Client
 	Reader                            client.Reader
 	Namespace, Controller, GatewayURL string
+	MatrixURL                         string
 	UnifiedEntry                      bool
 	Audit                             *audit.Client
 	WorkerKey                         func(context.Context, string) (string, error)
@@ -264,17 +265,18 @@ func (s *Service) Register(mux *http.ServeMux, mw *auth.Middleware) *auth.Middle
 		mux.Handle(method+" "+Base+path, s.limited(timeout, h))
 	}
 	private := func(method, path string, h http.HandlerFunc, timeout time.Duration) {
-		handle(method, path, s.browser(mw.Authenticate(h)), timeout)
+		handle(method, path, mw.Authenticate(h), timeout)
 	}
 	manage := func(method, path string, h http.HandlerFunc) {
 		private(method, path, admin(h), 30*time.Second)
 	}
-	handle("GET", "/console/", console(), 15*time.Second)
 	handle("GET", "/options", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		send(w, map[string]bool{"wecom": s.Directory != nil})
 	}), 10*time.Second)
 	handle("GET", "/wecom/login", http.HandlerFunc(s.login), 10*time.Second)
 	handle("GET", "/wecom/callback", http.HandlerFunc(s.callback), 30*time.Second)
+	handle("POST", "/wecom/exchange", http.HandlerFunc(s.exchange), 10*time.Second)
+	s.registerMatrix(mux)
 	private("GET", "/me", s.me, 10*time.Second)
 	private("POST", "/logout", s.logout, 10*time.Second)
 	private("POST", "/session/token", s.issueToken, 10*time.Second)

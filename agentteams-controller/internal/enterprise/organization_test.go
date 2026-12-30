@@ -234,11 +234,8 @@ func TestWeComLoginAndRevocation(t *testing.T) {
 	cookie := f.login()
 	req = httptest.NewRequest("POST", Base+"/session/token", nil)
 	req.AddCookie(cookie)
-	f.do(req, 403)
-	req.Header.Set("X-AgentTeams-Console", "1")
-	req.Header.Set("Origin", "https://untrusted.example")
-	f.do(req, 403)
-	req.Header.Set("Origin", f.svc.Origin)
+	f.do(req, 401)
+	req.Header.Set("Authorization", "Bearer "+cookie.Value)
 	result := decode[struct {
 		Token   string
 		Expires time.Time

@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	stateCookie   = "__Secure-at-wecom-state"
-	sessionCookie = "__Secure-at-enterprise"
-	callbackPath  = Base + "/wecom/callback"
+	stateCookie    = "__Secure-at-wecom-state"
+	ticketCookie   = "__Host-at-wecom-ticket"
+	dashboardLogin = "/dashboard/api/auth/wecom/"
+	callbackPath   = Base + "/wecom/callback"
 )
 
 var sessionID = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -145,12 +146,15 @@ func (s *Service) ForMatrix(next http.Handler) http.Handler {
 }
 
 func (s *Service) newSession(ctx context.Context, h *v1.Human, parent string, expires time.Time) (string, error) {
-	raw := SessionPrefix + randomID()
-	hash := digest(raw)
 	kind := "browser"
 	if parent != "" {
 		kind = "api"
 	}
+	return s.createCredential(ctx, h, SessionPrefix+randomID(), kind, parent, expires)
+}
+
+func (s *Service) createCredential(ctx context.Context, h *v1.Human, raw, kind, parent string, expires time.Time) (string, error) {
+	hash := digest(raw)
 	rec := sessionRecord{session: session{ID: hash[:32], Human: h.Name, Kind: kind, Issued: s.now(), Expires: expires}, Hash: hash, Binding: sessionBinding(h), Parent: parent}
 	obj, err := s.read(ctx, "session", rec.ID, &sessionRecord{})
 	if err != nil || obj.ResourceVersion != "" {
@@ -164,29 +168,6 @@ func (s *Service) newSession(ctx context.Context, h *v1.Human, parent string, ex
 
 func cookie(w http.ResponseWriter, name, path, value string, age int) {
 	http.SetCookie(w, &http.Cookie{Name: name, Path: path, Value: value, MaxAge: age, Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
-}
-
-// Cookies are accepted only by the same-origin console, not implicitly by
-// the Controller's other API routes. A custom header excludes cross-site forms.
-func (s *Service) browser(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if len(r.Header.Values("Authorization")) == 0 {
-			c, err := r.Cookie(sessionCookie)
-			if err != nil || !strings.HasPrefix(c.Value, SessionPrefix) {
-				fail(w, 401, "请先登录")
-				return
-			}
-			if r.Header.Get("X-AgentTeams-Console") != "1" ||
-				(r.Header.Get("Origin") != "" && r.Header.Get("Origin") != s.Origin) ||
-				(r.Header.Get("Sec-Fetch-Site") != "" && r.Header.Get("Sec-Fetch-Site") != "same-origin") {
-				fail(w, 403, "仅接受同源控制台请求")
-				return
-			}
-			r = r.Clone(r.Context())
-			r.Header.Set("Authorization", "Bearer "+c.Value)
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 func (s *Service) login(w http.ResponseWriter, r *http.Request) {
@@ -228,14 +209,51 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "账号未同步、已停用或主部门已变更，请联系管理员重新同步")
 		return
 	}
+	// A browser gets only a one-time handoff, never a Controller bearer.
+	ticket, err := s.createCredential(ctx, h, randomID(), "ticket", "", s.now().Add(time.Minute))
+	if err != nil {
+		writeFailure(w, err)
+		return
+	}
+	cookie(w, ticketCookie, "/", ticket, 60)
+	http.Redirect(w, r, dashboardLogin, http.StatusSeeOther)
+}
+
+// exchange is called by the Dashboard server. Consume the ticket atomically
+// before issuing a session, including when several replicas race to redeem it.
+func (s *Service) exchange(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Ticket string `json:"ticket"`
+	}
+	if !input(w, r, &in) {
+		return
+	}
+	ctx := r.Context()
+	hash := digest(in.Ticket)
+	var ticket sessionRecord
+	obj, err := s.read(ctx, "session", hash[:32], &ticket)
+	if err != nil || len(in.Ticket) != 43 || ticket.Kind != "ticket" || ticket.Hash != hash || !s.now().Before(ticket.Expires) {
+		fail(w, 401, "登录已过期，请重新登录")
+		return
+	}
+	h, err := s.managedHuman(ctx, ticket.Human)
+	if err != nil || ticket.Binding != sessionBinding(h) ||
+		s.Client.Delete(ctx, obj, client.Preconditions{ResourceVersion: &obj.ResourceVersion, UID: &obj.UID}) != nil {
+		fail(w, 401, "登录请求已失效")
+		return
+	}
+	identity, err := auth.ResolveHumanIdentity(ctx, s.Client, s.Namespace, h, h.Status.MatrixUserID)
+	if err != nil || identity == nil {
+		fail(w, 403, "无法确认账号权限")
+		return
+	}
 	token, err := s.newSession(ctx, h, "", s.now().Add(s.SessionTTL))
 	if err != nil {
 		writeFailure(w, err)
 		return
 	}
-	cookie(w, sessionCookie, Base, token, int(s.SessionTTL.Seconds()))
 	s.record(ctx, h.Name, auth.RoleHuman, "wecom_login", h.Name, "browser")
-	http.Redirect(w, r, Base+"/console/", http.StatusSeeOther)
+	send(w, map[string]any{"token": token, "name": identity.Username, "matrixUserId": identity.MatrixUserID, "permissionLevel": identity.HumanPermissionLevel, "teams": identity.Teams})
 }
 
 func (s *Service) me(w http.ResponseWriter, r *http.Request) {
@@ -281,9 +299,6 @@ func (s *Service) logout(w http.ResponseWriter, r *http.Request) {
 	if err := s.Client.Delete(r.Context(), sec); client.IgnoreNotFound(err) != nil {
 		writeFailure(w, err)
 		return
-	}
-	if current.Kind == "browser" {
-		cookie(w, sessionCookie, Base, "", -1)
 	}
 	s.audit(r.Context(), "enterprise_logout", current.Human, current.Kind)
 	w.WriteHeader(204)
@@ -336,6 +351,9 @@ func (s *Service) sessionSnapshot(ctx context.Context) ([]sessionDetails, []*cor
 	now := s.now()
 	for i, rec := range records {
 		h := users[rec.Human]
+		if rec.Kind == "ticket" && now.Before(rec.Expires) {
+			continue
+		}
 		if !now.Before(rec.Expires) || rec.Kind != "browser" && !rec.hasParent(browsers[rec.Parent]) ||
 			s.Directory != nil && (h == nil || rec.Binding != sessionBinding(h)) {
 			stale = append(stale, &list[i])

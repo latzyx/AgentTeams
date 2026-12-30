@@ -14,7 +14,7 @@ import (
 
 func TestEnterpriseControllerRoutesAreOptIn(t *testing.T) {
 	off, k := etagRouteServer(t)
-	if got := etagDo(t, off, enterprise.Base+"/console/", ""); got.Code != 404 {
+	if got := etagDo(t, off, enterprise.Base+"/options", ""); got.Code != 404 {
 		t.Fatalf("enterprise enabled by default %d", got.Code)
 	}
 	mw := auth.NewMiddleware(&callerScopedAuth{}, nil, auth.NewAuthorizer(), k, "default")
@@ -23,7 +23,7 @@ func TestEnterpriseControllerRoutesAreOptIn(t *testing.T) {
 		route, token string
 		status       int
 	}{
-		{"/console/", "", 200}, {"/console/app.js", "", 200}, {"/options", "", 200},
+		{"/console/", "", 404}, {"/console/app.js", "", 404}, {"/options", "", 200},
 		{"/resources", "sa-token", 200}, {"/resources", "l2-token", 403}, {"/resources", "ates_bad-token", 401},
 		{"/resources", "", 401}, {"/wecom/login", "", 503},
 	} {

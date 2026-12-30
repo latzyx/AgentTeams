@@ -16,7 +16,7 @@ import (
 func newEnterpriseService(deps ServerDeps, events *audit.Client) *enterprise.Service {
 	d := enterprise.Dependencies{
 		Client: deps.Client, Reader: deps.APIReader, Namespace: deps.Namespace, Controller: deps.ControllerName,
-		GatewayURL: deps.GatewayURL, UnifiedEntry: deps.UnifiedEntry, Audit: events, MCPRequest: enterpriseMCPRequest,
+		GatewayURL: deps.GatewayURL, MatrixURL: deps.MatrixConfig.ServerURL, UnifiedEntry: deps.UnifiedEntry, Audit: events, MCPRequest: enterpriseMCPRequest,
 	}
 	if deps.Provisioner != nil {
 		d.WorkerKey = deps.Provisioner.WorkerGatewayKey

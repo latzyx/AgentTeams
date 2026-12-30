@@ -45,7 +45,7 @@ func (c chatRequest) valid(name string) bool {
 
 func (s *Service) invocation(mw *auth.Middleware) http.Handler {
 	call := http.HandlerFunc(s.invoke)
-	human := s.browser(mw.Authenticate(call))
+	human := mw.Authenticate(call)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(r.Header.Values("Authorization")) > 1 {
 			fail(w, 401, "请使用唯一的调用凭据")

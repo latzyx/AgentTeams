@@ -176,28 +176,52 @@ func (f *harness) loginRequest() *http.Request {
 	req.AddCookie(result.Cookies()[0])
 	return req
 }
-func (f *harness) login() *http.Cookie {
+func (f *harness) ticket() string {
 	f.t.Helper()
 	result := f.do(f.loginRequest(), 303).Result()
-	if result.Header.Get("Location") != Base+"/console/" {
+	if result.Header.Get("Location") != "/dashboard/api/auth/wecom/" {
 		f.t.Fatal("unexpected redirect")
 	}
 	for _, cookie := range result.Cookies() {
-		if cookie.Name == sessionCookie && cookie.Secure && cookie.HttpOnly && cookie.SameSite == http.SameSiteLaxMode && cookie.Path == Base {
-			return cookie
+		if cookie.Name == ticketCookie && cookie.Secure && cookie.HttpOnly && cookie.SameSite == http.SameSiteLaxMode && cookie.Path == "/" && cookie.MaxAge == 60 && len(cookie.Value) == 43 {
+			return cookie.Value
 		}
 	}
-	f.t.Fatal("missing secure session cookie")
-	return nil
+	f.t.Fatal("missing one-time ticket")
+	return ""
 }
 
-func TestEnterpriseConsoleAndAdminBoundary(t *testing.T) {
+func (f *harness) login() *http.Cookie {
+	f.t.Helper()
+	body := map[string]string{"ticket": f.ticket()}
+	result := decode[struct {
+		Token, Name, MatrixUserID string
+		PermissionLevel           int
+	}](f.t, f.call("POST", "/wecom/exchange", "", body, 200))
+	if !strings.HasPrefix(result.Token, SessionPrefix) || result.Name == "" || result.MatrixUserID == "" || result.PermissionLevel == 0 {
+		f.t.Fatal("incomplete session")
+	}
+	f.call("POST", "/wecom/exchange", "", body, 401)
+	return &http.Cookie{Name: "test", Value: result.Token}
+}
+
+func TestDashboardTicketExpiration(t *testing.T) {
+	f := setup(t)
+	f.sync(departmentGrants())
+	f.activate("alice")
+	ticket := f.ticket()
+	f.call("GET", "/me", ticket, nil, 401)
+	if sessions := decode[[]session](t, f.call("GET", "/sessions", "admin", nil, 200)); len(sessions) != 0 {
+		t.Fatal("ticket counted as a session")
+	}
+	f.now = f.now.Add(time.Minute)
+	f.call("POST", "/wecom/exchange", "", map[string]string{"ticket": ticket}, 401)
+}
+
+func TestEnterpriseAdminBoundary(t *testing.T) {
 	f := setup(t)
 	for _, route := range []string{"/console/", "/console/app.js", "/console/style.css"} {
-		result := f.call("GET", route, "", nil, 200)
-		if result.Body.Len() < 300 || result.Header().Get("Content-Security-Policy") == "" || result.Header().Get("Cache-Control") != "no-store" {
-			t.Fatal("incomplete or unsafe console")
-		}
+		f.call("GET", route, "", nil, 404)
 	}
 	for _, path := range []string{"/organization", "/resources", "/sessions", "/mcp"} {
 		f.call("GET", path, "", nil, 401)
