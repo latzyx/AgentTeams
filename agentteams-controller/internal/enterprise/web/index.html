@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>企业控制台 · AgentTeams</title>
+  <link rel="stylesheet" href="./style.css">
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <section id="login" hidden>
+    <div class="login-panel">
+      <div class="brand"><span class="mark">A</span>AgentTeams</div>
+      <h1>登录企业工作台</h1>
+      <p>使用企业微信访问组织为你开通的 Agent 服务。</p>
+      <a class="primary button" href="../wecom/login" id="wecom-login">企业微信登录</a>
+      <details id="admin-login">
+        <summary>使用现有 Controller 凭据</summary>
+        <form id="login-form">
+          <label>访问令牌<input name="token" type="password" autocomplete="off" required placeholder="粘贴管理员或用户令牌"></label>
+          <p>令牌仅在本页内存中使用，刷新页面后需重新输入。</p>
+          <button class="primary">登录</button>
+        </form>
+      </details>
+      <p class="error" id="login-error" role="alert"></p>
+    </div>
+  </section>
+  <div id="shell" hidden>
+    <aside>
+      <div class="brand"><span class="mark">A</span>AgentTeams</div>
+      <nav id="nav" aria-label="工作台导航"></nav>
+      <div class="account"><span id="initial"></span><div><strong id="user"></strong><small id="role"></small></div>
+        <button id="exit" title="退出登录" aria-label="退出登录">退出</button>
+      </div>
+    </aside>
+    <main>
+      <div class="breadcrumb"><span>企业工作台</span><span>/</span><span id="section"></span><button id="refresh">刷新</button></div>
+      <header><div><h1 id="title"></h1><p id="subtitle"></p></div><div class="actions" id="actions"></div></header>
+      <div id="content" aria-live="polite"></div>
+    </main>
+  </div>
+  <dialog id="modal" aria-labelledby="modal-title">
+    <form id="modal-form">
+      <div class="modal-head"><h2 id="modal-title"></h2><button type="button" class="bare" id="close" aria-label="关闭">×</button></div>
+      <div id="fields"></div>
+      <div class="error" id="form-error" role="alert"></div>
+      <footer><button type="button" id="cancel">取消</button><button class="primary" id="submit">确定</button></footer>
+    </form>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

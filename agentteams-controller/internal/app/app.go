@@ -24,6 +24,7 @@ import (
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/controller"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/credentials"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/credprovider"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/enterprise"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/executor"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/gateway"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/initializer"
@@ -851,7 +852,21 @@ func (a *App) adminPasswordRotation() *credentials.AdminPasswordRotation {
 }
 
 func (a *App) initHTTPServer(_ context.Context) error {
+	ent, err := enterprise.ConfigFromEnv()
+	if err != nil {
+		return err
+	}
+	if ent != nil {
+		if a.restCfg == nil {
+			return fmt.Errorf("enterprise APIs require Controller authentication")
+		}
+		if ent.Directory != nil && !a.cfg.MatrixAppServiceEnabled {
+			return fmt.Errorf("WeCom login requires Matrix AppService")
+		}
+	}
 	a.httpServer = server.NewHTTPServer(a.cfg.HTTPAddr, server.ServerDeps{
+		Enterprise:            ent,
+		UnifiedEntry:          a.cfg.UnifiedEntryEnabled,
 		DefaultBackendRuntime: a.cfg.WorkerBackendRuntime,
 		HandoffMatrix:         a.provisioner.HandoffMatrix(),
 		Client:                a.mgr.GetClient(),
@@ -887,6 +902,11 @@ func (a *App) initHTTPServer(_ context.Context) error {
 		PluginDir:             a.cfg.PluginDir(),
 		SkillScanner:          a.skillScanner,
 	})
+	if ent != nil {
+		if err := a.mgr.Add(manager.RunnableFunc(a.httpServer.RunEnterprise)); err != nil {
+			return err
+		}
+	}
 	// The manager runs this job only on the elected controller replica.
 	return a.mgr.Add(manager.RunnableFunc(a.httpServer.RunTaskRoomAutoArchive))
 }

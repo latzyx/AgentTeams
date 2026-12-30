@@ -15,6 +15,7 @@ import (
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/backend"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/credentials"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/enterprise"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/gateway"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/httputil"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/matrix"
@@ -31,6 +32,8 @@ import (
 
 // ServerDeps aggregates all dependencies needed by the HTTP API handlers.
 type ServerDeps struct {
+	Enterprise       *enterprise.Config
+	UnifiedEntry     bool
 	PodLogClient     podLogClient
 	HandoffMatrix    service.WorkerHandoffMatrix
 	WorkerEnvBuilder *service.WorkerEnvBuilder
@@ -72,6 +75,7 @@ type ServerDeps struct {
 
 // HTTPServer serves the unified controller REST API.
 type HTTPServer struct {
+	enterprise         *enterprise.Service
 	Addr               string
 	Mux                *http.ServeMux
 	server             *http.Server
@@ -113,6 +117,12 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 	}
 
 	mw := deps.AuthMw
+	auditClient := audit.NewClient(deps.OSS)
+	if deps.Enterprise != nil {
+		s.enterprise = newEnterpriseService(deps, auditClient)
+		mw = s.enterprise.Register(mux, mw)
+		deps.AuthMw = mw
+	}
 	if enabled, _ := strconv.ParseBool(os.Getenv("AGENTTEAMS_UNIFIED_ENTRY_ENABLED")); enabled && os.Getenv("AGENTTEAMS_DASHBOARD_URL") != "" {
 		mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 			target := "/dashboard/"
@@ -210,7 +220,6 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 	// --- Declarative resource CRUD ---
 	// One shared audit client: resource mutations (human updates, capability
 	// changes) and approval OFF transitions append to the same durable trail.
-	auditClient := audit.NewClient(deps.OSS)
 	rh := NewResourceHandler(deps.Client, deps.Namespace, deps.Backend, deps.ControllerName, auditClient).WithOSS(deps.OSS).WithAPIReader(deps.APIReader)
 	rh.workerEnvBuilder = deps.WorkerEnvBuilder
 	rh.defaultWorkerRuntime = deps.DefaultWorkerRuntime
