@@ -462,27 +462,31 @@ func (s *Service) automaticSync(ctx context.Context) error {
 	}
 	defer s.syncMu.Unlock()
 	var state organizationState
-	record, err := s.read(ctx,"directory","wecom",&state)
+	record, err := s.read(ctx, "directory", "wecom", &state)
 	if err != nil {
 		return err
 	}
 	if s.Directory == nil || state.Issuer != s.Directory.Issuer() || state.SyncedAt == nil || state.Incomplete {
 		return errors.New("a complete reviewed directory sync is required")
 	}
-	blocked:=func(reason string) error {
+	blocked := func(reason string) error {
 		// Save a generic notice once, without any third-party response or
 		// PII. CAS prevents a failed timer overwriting a newer manual sync.
-		if state.SyncNotice!=reason {
-			state.SyncNotice=reason
-			child,cancel:=context.WithTimeout(context.WithoutCancel(ctx),5*time.Second)
+		if state.SyncNotice != reason {
+			state.SyncNotice = reason
+			child, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			if err:=s.save(child,record,state);err!=nil {return err}
+			if err := s.save(child, record, state); err != nil {
+				return err
+			}
 		}
 		return errors.New(reason)
 	}
 	p, err := s.preview(ctx, nil)
 	if err != nil {
-		if errors.Is(err,errConflict) || errors.Is(err,errStore) {return err}
+		if errors.Is(err, errConflict) || errors.Is(err, errStore) {
+			return err
+		}
 		return blocked("定时同步未完成，请检查企业微信应用权限及网络并重新预览。")
 	}
 	// Disappearance from the app's visible range is not proof of resignation.

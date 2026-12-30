@@ -134,6 +134,7 @@ type Dependencies struct {
 	UnifiedEntry                      bool
 	Audit                             *audit.Client
 	WorkerKey                         func(context.Context, string) (string, error)
+	MatrixToken                       func(context.Context, *v1.Human) (string, error)
 	MCPRequest                        func(ctx context.Context, target Target, method string, params map[string]any) (map[string]any, error)
 	WorkerReady                       func(ctx context.Context, worker, domain string) error
 }
@@ -256,7 +257,9 @@ func (s *Service) limited(timeout time.Duration, next http.Handler) http.Handler
 // Register also returns the middleware used by the rest of the Controller
 // so an explicitly issued enterprise bearer token can use the normal APIs.
 func (s *Service) Register(mux *http.ServeMux, mw *auth.Middleware) *auth.Middleware {
-	mw = mw.WithTokenPrefix(SessionPrefix, s)
+	// Endpoint keys are only accepted on the explicit invocation route.
+	// Reject misplaced keys locally, before TokenReview or Matrix whoami.
+	mw = mw.WithTokenPrefix(SessionPrefix, s).WithTokenPrefix(keyPrefix, s)
 	handle := func(method, path string, h http.Handler, timeout time.Duration) {
 		mux.Handle(method+" "+Base+path, s.limited(timeout, h))
 	}

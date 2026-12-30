@@ -159,10 +159,20 @@ func TestMissingEmployeeRequiresReviewAndNoAutomaticMassRemoval(t *testing.T) {
 	if err := f.svc.automaticSync(ctx); err == nil {
 		t.Fatal("missing employee was automatically deactivated")
 	}
+	notice := decode[organizationState](t, f.call("GET", "/organization", "admin", nil, 200))
+	if !strings.Contains(notice.SyncNotice, "不再可见") || notice.DepartmentEpochs != nil {
+		t.Fatal("missing warning or internal department metadata exposed")
+	}
+	if err := f.svc.automaticSync(ctx); err == nil {
+		t.Fatal("unchanged problem should still be reported")
+	}
 	if f.human("bob").Suspended() {
 		t.Fatal("incomplete source removed an employee")
 	}
 	f.sync(nil)
+	if state := decode[organizationState](t, f.call("GET", "/organization", "admin", nil, 200)); state.SyncNotice != "" {
+		t.Fatal("successful manual sync did not clear the alert")
+	}
 	b := f.human("bob")
 	if !b.Suspended() || len(b.Spec.AccessibleWorkers) > 0 {
 		t.Fatal("reviewed removal did not suspend user")

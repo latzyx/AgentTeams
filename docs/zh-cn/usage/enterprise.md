@@ -62,11 +62,23 @@ enterprise:
 4. 等待成员从「开通中」转为「在职」，即可使用企业微信登录。点姓名可查看完整组织路径、企业微信账号、权限级别和 Human 资源名。需要企微管理员时，使用现有管理员管理流程明确授予该 Human L1。没有任何部门或负责人会自动获得 L1。
 5. 另在「发布管理 → 访问设置」勾选允许调用生产 Endpoint 的主部门。团队和 Worker 的管理授权与生产接口调用权限分开设置。
 
+若已有管理员 Matrix 访问令牌，可直接用它访问控制台。Kubernetes 中也可使用已配置的管理员 ServiceAccount。仅在该账号已存在且你有权为其签发短期凭据时，使用以下方式验证管理员身份。请按实例配置调整命名空间、资源前缀和 `AGENTTEAMS_AUTH_AUDIENCE`，不要将令牌输出到共享日志。
+
+```bash
+BASE=https://agents.example.org/api/v1/enterprise
+ADMIN_TOKEN="$(kubectl -n apps create token agentteams-admin --audience=agentteams-controller --duration=15m)"
+curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/me"
+```
+
+确认响应中的 `admin` 为 `true` 后再进行管理操作。管理结束后执行 `unset ADMIN_TOKEN`。嵌入式部署可由管理员使用实例本身的 Controller 凭据，不需要安装 kubectl。
+
 ## 组织同步规则
 
 - 一个 Controller 对应一个企业。保存完整部门树，每人只存一个 `departmentId`。按企业和 UserID 识别成员，姓名变化不会创建新账号。
 - 优先取 `main_department`。列表缺失主部门且员工属于多个部门时，单次同步对该账号补查一次 `user/get`。仅有一个部门时可以直接使用它。无法确认主部门、部门不在可见范围、树缺失上级或有环时，先修复上游数据。不会按返回顺序猜测。
 - 「负责人」仅表示其在主部门的标记。树中的人数为直属在职人数。「包含下级部门」只改变浏览范围，权限不向下继承。同一员工不会因兼任重复显示或取得其他部门的权限。
+- 搜索部门时会保留匹配部门的上级路径。部门更名或移动后保留原来的 Endpoint 授权。部门删除并完成同步后，即使新部门复用编号也需重新授权。
+- 定时同步发现可见范围缩小、读取失败或授权异常时，组织架构页会显示提示。重新预览并完成同步后，提示消失。
 - 同步只更新本实例管理的企微 Human。非企微账号保留，同一企业身份冲突时停止同步。在职的 L1 保留显式授予的管理员权限。其他同步账号的团队和 Worker 范围以部门规则为准。
 - 调岗重算权限并使旧会话失效。停用、离职或经确认移出可见范围后，账号保留用于审计，撤销登录与资源访问，房间移除由原有协调器异步执行。恢复时按当前主部门重新授权，需重新登录，已移除的 L1 权限不会自动恢复。
 - 第一次完整人工同步后才可定时应用。定时同步处理明确的禁用状态。人员消失、部门移除、空通讯录、全员停用、上次部分失败等情况要求管理员复核。可见范围缩小时应先确认原因，避免误停。显式离职与上次成功同步之间存在时间窗口，紧急情况先从「登录会话」强制退出。
@@ -75,6 +87,8 @@ enterprise:
 ### 登录会话
 
 浏览器会话使用 Secure、HttpOnly Cookie。登录时会复核企微账号状态及主部门。每次 API 验证会读取当前 Human，重新计算访问范围。企微登录后可在「我的服务」签发最多 30 分钟的 `ates_` 令牌，按本人权限调用 Controller 的 Bearer 接口。它不会延长登录时间，也不能用来签发下一枚令牌。退出浏览器会话会同时使派生令牌失效，管理员也可以单独撤销一枚令牌。
+
+访问 Controller 中需要 Matrix 身份的聊天、房间文件或时区接口时，服务端先核对企微身份派生出的 Matrix 用户，再通过 AppService 代表本人访问。原有房间成员检查仍然生效。`ates_` 令牌不能直接登录 Matrix 或替代 Dashboard 会话。
 
 ## 发布生产 Endpoint
 
@@ -167,6 +181,20 @@ curl -fsS https://agents.example.org/api/v1/enterprise/endpoints/support/v1/chat
 | `GET /endpoints` | 管理员可见版本和密钥元数据，普通成员仅可见获授权的在线服务 |
 | `POST /endpoints/{name}` | `action` 取 `stage`、`publish`、`rollback`、`disable`、`access`、`worker-key`、`key-create` 或 `key-revoke`。首次创建外需携带最新 `revision` |
 | `GET /mcp`、`GET /mcp/{server}/tools`、`PUT /mcp/{server}/{worker}` | 策略、发现工具和保存 `{"revision":"…","tools":["read"]}`。空工具列表撤销授权 |
+
+以首次发布 `support` 为例，以下三个请求分别创建候选版本、发布和授权。使用上一个成功响应里的 `revision` 替换占位符，并把示例部门编号改成 `GET /organization` 里实际的主部门编号。请求发往 `POST /endpoints/support`。
+
+```json
+{"action":"stage","target":"help-v1","version":"v1.0.0","note":"首个生产版本"}
+```
+
+```json
+{"action":"publish","version":"v1.0.0","revision":"STAGE_REVISION"}
+```
+
+```json
+{"action":"access","departments":[2],"maxConcurrent":8,"revision":"PUBLISH_REVISION"}
+```
 
 排查时先查看 Controller 审计中的 `wecom_login_denied`、`organization_sync_blocked`、`organization_sync_partial`、`endpoint_*` 和 `mcp_*`。同步失败先检查企微可见范围、可信 IP、应用 Secret 及 Matrix AppService 状态。登录回来提示请求无效时，检查回调源、HTTPS、Cookie、代理访问路径和系统时间。
 

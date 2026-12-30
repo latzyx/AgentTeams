@@ -145,8 +145,9 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 	}
 	assistant := NewAssistantHandler(deps)
 	ctxHandler := newChatContextHandler(deps)
-	mux.Handle("GET /api/v1/chat/usage", mw.Authenticate(http.HandlerFunc(ctxHandler.roomUsage)))
-	chatContext := mw.Authenticate(ctxHandler)
+	matrixUser := func(h http.Handler) http.Handler { return mw.Authenticate(s.enterprise.ForMatrix(h)) }
+	mux.Handle("GET /api/v1/chat/usage", matrixUser(http.HandlerFunc(ctxHandler.roomUsage)))
+	chatContext := matrixUser(ctxHandler)
 	mux.Handle("GET "+chatContextPath, chatContext)
 	mux.Handle("POST "+chatContextPath+"/compact", chatContext)
 	mux.Handle("POST "+chatContextPath+"/cancel", chatContext)
@@ -163,13 +164,13 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 	rooms := matrix.NewRoomLifecycleClient(deps.MatrixConfig.ServerURL, deps.MatrixClient)
 	archives := newTaskRoomArchiveHandler(deps, rooms)
 	s.archives = archives
-	timezones := mw.Authenticate(&timezoneHandler{deps: deps, actorToken: archives.actorToken})
+	timezones := matrixUser(&timezoneHandler{deps: deps, actorToken: archives.actorToken})
 	mux.Handle("GET /api/v1/chat/timezone", timezones)
 	mux.Handle("PUT /api/v1/chat/timezone", timezones)
-	mux.Handle("GET /api/v1/task-rooms/archived", mw.Authenticate(http.HandlerFunc(archives.List)))
-	mux.Handle("GET /api/v1/task-rooms/{roomId}/archive", mw.Authenticate(http.HandlerFunc(archives.Status)))
+	mux.Handle("GET /api/v1/task-rooms/archived", matrixUser(http.HandlerFunc(archives.List)))
+	mux.Handle("GET /api/v1/task-rooms/{roomId}/archive", matrixUser(http.HandlerFunc(archives.Status)))
 	for _, action := range []string{"archive", "unarchive", "delete"} {
-		mux.Handle("POST /api/v1/task-rooms/{roomId}/"+action, mw.Authenticate(archives.Mutate(action)))
+		mux.Handle("POST /api/v1/task-rooms/{roomId}/"+action, matrixUser(archives.Mutate(action)))
 	}
 	s.coordination = NewCoordinationHandler(deps)
 	s.coordination.assistant = assistant
@@ -197,7 +198,7 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 	mux.Handle("PUT /api/v1/files/policy", mw.Authenticate(filePolicyHandler(deps.OSS)))
 	mux.Handle("GET /api/v1/version", mw.Authenticate(httputil.ETagMiddleware(http.HandlerFunc(sh.Version))))
 	avatarAPI := avatarHandler{dir: "/data/avatars", matrix: deps.MatrixConfig.ServerURL}
-	avatars := mw.Authenticate(avatarAPI)
+	avatars := matrixUser(avatarAPI)
 	mux.Handle("PUT /api/v1/avatars/agent/{name}", mw.Authenticate(avatarAPI.updateAgent(deps)))
 	mux.Handle("GET /api/v1/avatars/presets", avatars)
 	mux.Handle("GET /api/v1/avatars/{kind}/{name}", avatars)
@@ -439,9 +440,9 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 
 	// --- Tasks ---
 	taskHandler := NewTaskHandler(deps.Client, deps.Namespace, deps.OSS, deps.MatrixClient)
-	roomFiles := taskHandler.roomFiles(deps.MatrixConfig.ServerURL)
-	mux.HandleFunc("POST /api/v1/room-files", roomFiles)
-	mux.HandleFunc("GET /api/v1/room-files/{scope}/{id}", roomFiles)
+	roomFiles := s.enterprise.ForMatrix(taskHandler.roomFiles(deps.MatrixConfig.ServerURL))
+	mux.Handle("POST /api/v1/room-files", roomFiles)
+	mux.Handle("GET /api/v1/room-files/{scope}/{id}", roomFiles)
 	taskHandler.archives = archives
 	taskHandler.coordination = s.coordination
 	s.coordination.taskNotifications = taskHandler
@@ -515,9 +516,12 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 	if deps.MatrixClient != nil {
 		chatsh.joinedRooms = deps.MatrixClient.ListJoinedRooms
 	}
-	mux.Handle("GET /api/v1/workers/{name}/chats", mw.RequireAuthz(authpkg.ActionGet, "worker", nameFn)(http.HandlerFunc(chatsh.listChats)))
-	mux.Handle("GET /api/v1/workers/{name}/chats/{chat_id}", mw.RequireAuthz(authpkg.ActionGet, "worker", nameFn)(http.HandlerFunc(chatsh.getChat)))
-	mux.Handle("GET /api/v1/workers/{name}/chats/{chat_id}/status", mw.RequireAuthz(authpkg.ActionGet, "worker", nameFn)(http.HandlerFunc(chatsh.getChatStatus)))
+	workerChat := func(h http.HandlerFunc) http.Handler {
+		return mw.RequireAuthz(authpkg.ActionGet, "worker", nameFn)(s.enterprise.ForMatrix(h))
+	}
+	mux.Handle("GET /api/v1/workers/{name}/chats", workerChat(chatsh.listChats))
+	mux.Handle("GET /api/v1/workers/{name}/chats/{chat_id}", workerChat(chatsh.getChat))
+	mux.Handle("GET /api/v1/workers/{name}/chats/{chat_id}/status", workerChat(chatsh.getChatStatus))
 
 	// --- Worker knowledge base files (read-only MEMORY.md / memory/** / digest/** inspection; proxy to the worker's qwenpaw app) ---
 	wfh := NewWorkspaceFilesHandler(deps.Client, deps.Namespace, deps.KubeMode, deps.ContainerPrefix)

@@ -107,6 +107,43 @@ func (s *Service) Authenticate(ctx context.Context, token string) (*auth.CallerI
 	return auth.ResolveHumanIdentity(ctx, s.Client, s.Namespace, h, h.Status.MatrixUserID)
 }
 
+// ForMatrix is applied only to handlers that make calls on behalf of a
+// Matrix user. Keep Controller credentials out of homeserver requests. The
+// original header is left untouched for upstream middleware and auditing.
+func (s *Service) ForMatrix(next http.Handler) http.Handler {
+	if s == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if strings.HasPrefix(token, keyPrefix) {
+			fail(w, 401, "需要用户身份")
+			return
+		}
+		if !strings.HasPrefix(token, SessionPrefix) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		_, _, h, err := s.lookupSession(ctx, token)
+		c := auth.CallerFromContext(ctx)
+		if err != nil || !bearer || s.MatrixToken == nil || len(r.Header.Values("Authorization")) != 1 ||
+			c != nil && (c.Username != h.Name || c.MatrixUserID != h.Status.MatrixUserID) {
+			fail(w, 401, "企业会话无效")
+			return
+		}
+		matrixToken, err := s.MatrixToken(ctx, h)
+		if err != nil || matrixToken == "" {
+			fail(w, 503, "暂时无法获取本人的 Matrix 身份")
+			return
+		}
+		clone := r.Clone(r.Context())
+		clone.Header.Set("Authorization", "Bearer "+matrixToken)
+		next.ServeHTTP(w, clone)
+	})
+}
+
 func (s *Service) newSession(ctx context.Context, h *v1.Human, parent string, expires time.Time) (string, error) {
 	raw := SessionPrefix + randomID()
 	hash := digest(raw)

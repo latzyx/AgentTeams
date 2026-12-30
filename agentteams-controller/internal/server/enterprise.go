@@ -5,7 +5,10 @@ import (
 	"errors"
 	"time"
 
+	v1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/audit"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/controller/humanidentity"
+	_ "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/controller/humanidentity/externalsso"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/enterprise"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/gateway"
 )
@@ -17,6 +20,13 @@ func newEnterpriseService(deps ServerDeps, events *audit.Client) *enterprise.Ser
 	}
 	if deps.Provisioner != nil {
 		d.WorkerKey = deps.Provisioner.WorkerGatewayKey
+		d.MatrixToken = func(ctx context.Context, h *v1.Human) (string, error) {
+			resolved, err := humanidentity.ResolveHuman(&h.Spec, h.Name, humanidentity.Deps{Provisioner: deps.Provisioner})
+			if err != nil || resolved.Source.Key() != humanidentity.KeyExternalSSO || resolved.MatrixUserID != h.Status.MatrixUserID {
+				return "", errors.New("enterprise Matrix identity mismatch")
+			}
+			return resolved.Source.EnsureUserToken(ctx, &h.Spec, &h.Status, h.Name)
+		}
 	}
 	if hg, ok := deps.Gateway.(*gateway.HigressClient); ok && hg != nil && deps.KubeMode == "embedded" {
 		d.WorkerReady = func(ctx context.Context, worker, domain string) error {

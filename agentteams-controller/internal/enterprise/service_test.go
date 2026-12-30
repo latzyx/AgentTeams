@@ -215,6 +215,45 @@ func TestEnterpriseConsoleAndAdminBoundary(t *testing.T) {
 	}
 }
 
+func TestEnterpriseTokenNeverForwardedToMatrix(t *testing.T) {
+	f := setup(t)
+	f.sync(departmentGrants())
+	h := f.activate("alice")
+	cookie := f.login()
+	api := decode[struct{ Token string }](t, f.call("POST", "/session/token", cookie.Value, nil, 200))
+	exchanges := 0
+	f.svc.MatrixToken = func(_ context.Context, actor *v1.Human) (string, error) {
+		exchanges++
+		if actor.Name != h.Name || actor.Status.MatrixUserID != h.Status.MatrixUserID {
+			t.Fatal("wrong Matrix user")
+		}
+		return "matrix-user-token", nil
+	}
+	f.mux.Handle("GET /matrix-test", f.svc.ForMatrix(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer matrix-user-token" {
+			t.Fatal("forwarded a Controller credential")
+		}
+		w.WriteHeader(204)
+	})))
+	call := func(raw string, status int) {
+		req := httptest.NewRequest("GET", "/matrix-test", nil)
+		req.Header.Set("Authorization", "Bearer "+raw)
+		f.do(req, status)
+		if req.Header.Get("Authorization") != "Bearer "+raw {
+			t.Fatal("request credentials mutated")
+		}
+	}
+	call("matrix-user-token", 204)
+	call(api.Token, 204)
+	call(keyPrefix+"invalid", 401)
+	call(SessionPrefix+"unknown", 401)
+	f.call("POST", "/logout", cookie.Value, nil, 204)
+	call(api.Token, 401)
+	if exchanges != 1 {
+		t.Fatalf("unexpected token exchanges %d", exchanges)
+	}
+}
+
 func TestEnterpriseEnvironmentIsOptIn(t *testing.T) {
 	for _, k := range []string{"ENTERPRISE_ENABLED", "ENTERPRISE_ORIGIN", "ENTERPRISE_SESSION_TTL", "WECOM_SYNC_INTERVAL", "WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_SECRET", "ENTERPRISE_TARGETS", "ENTERPRISE_MANAGED_AGENTS"} {
 		t.Setenv("AGENTTEAMS_"+k, "")
