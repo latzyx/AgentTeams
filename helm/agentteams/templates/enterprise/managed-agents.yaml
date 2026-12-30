@@ -1,0 +1,179 @@
+{{- $enterprise := .Values.enterprise | default dict }}
+{{- if $enterprise.enabled }}
+{{- $wecom := $enterprise.wecom | default dict }}
+{{- $ns := include "agentteams.namespace" . }}
+{{- range $alias, $agent := $enterprise.managedAgents }}
+{{- $name := include "agentteams.managedAgent.name" (dict "root" $ "alias" $alias) }}
+{{- $comp := dict "root" $ "component" (printf "agent-%s" $alias) }}
+{{- $scale := $agent.autoscaling | default dict }}
+{{- $resources := $agent.resources | default (dict "requests" (dict "cpu" "250m" "memory" "256Mi") "limits" (dict "cpu" "1" "memory" "1Gi")) }}
+{{- if or (not (regexMatch "^[a-z][a-z0-9-]{0,47}$" $alias)) (not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$" ($agent.image | default ""))) }}
+{{- fail "enterprise.managedAgents requires a valid alias and an image pinned by sha256 digest" }}
+{{- end }}
+{{- if or (not ($agent.model | default "" | trim)) (gt (len $agent.model) 256) (not $agent.tlsSecret) (not $agent.tokenSecret) }}
+{{- fail "enterprise.managedAgents requires model, tlsSecret and tokenSecret" }}
+{{- end }}
+{{- if and $agent.configSecret (has $agent.configSecret (list $wecom.existingSecret $enterprise.targetsSecret $agent.tlsSecret $agent.tokenSecret)) }}
+{{- fail "enterprise.managedAgents.configSecret must be a separate application-only Secret" }}
+{{- end }}
+{{- if and (hasKey $agent "replicas") (or $scale.enabled (not (regexMatch "^[1-9][0-9]*$" (toString $agent.replicas)))) }}
+{{- fail "set a positive managed Agent replicas count only when autoscaling is disabled" }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "agentteams.component.labels" $comp | nindent 4 }}
+spec:
+  {{- if not $scale.enabled }}
+  replicas: {{ $agent.replicas | default 1 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "agentteams.component.selectorLabels" $comp | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agentteams.component.selectorLabels" $comp | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: {{ $agent.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: https
+              containerPort: 8443
+          {{- with $agent.configSecret }}
+          envFrom:
+            - secretRef:
+                name: {{ . | quote }}
+          {{- end }}
+          env:
+            - name: PORT
+              value: "8443"
+            - name: TLS_CERT_FILE
+              value: /var/run/agent-tls/tls.crt
+            - name: TLS_KEY_FILE
+              value: /var/run/agent-tls/tls.key
+            - name: AGENTTEAMS_AGENT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $agent.tokenSecret | quote }}
+                  key: token
+          readinessProbe:
+            httpGet:
+              scheme: HTTPS
+              port: https
+              path: /health
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml $resources | nindent 12 }}
+          volumeMounts:
+            - name: tls
+              mountPath: /var/run/agent-tls
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ $agent.tlsSecret | quote }}
+            defaultMode: 0440
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "agentteams.component.labels" $comp | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "agentteams.component.selectorLabels" $comp | nindent 4 }}
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "agentteams.component.labels" $comp | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "agentteams.component.selectorLabels" $comp | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "agentteams.component.selectorLabels" (dict "root" $ "component" "controller") | nindent 14 }}
+      ports:
+        - port: 8443
+          protocol: TCP
+{{- if $scale.enabled }}
+{{- $min := get $scale "minReplicas" | toString }}
+{{- $max := get $scale "maxReplicas" | toString }}
+{{- $cpu := get $scale "targetCPU" | toString }}
+{{- if or (not (regexMatch "^[1-9][0-9]*$" $min)) (not (regexMatch "^[1-9][0-9]*$" $max)) (lt (int $max) (int $min)) (not (regexMatch "^[1-9][0-9]*$" $cpu)) (gt (int $cpu) 100) (not (get ($resources.requests | default dict) "cpu")) }}
+{{- fail "managed Agent autoscaling requires 1 <= minReplicas <= maxReplicas, targetCPU from 1 to 100 and a CPU request" }}
+{{- end }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "agentteams.component.labels" $comp | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $name }}
+  minReplicas: {{ $min }}
+  maxReplicas: {{ $max }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $cpu }}
+{{- end }}
+{{- end }}
+{{- end }}

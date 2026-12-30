@@ -15,7 +15,9 @@ import (
 	v1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/enterprise/wecom"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -35,12 +37,15 @@ type Rule struct {
 }
 
 type organizationState struct {
-	Issuer        string             `json:"issuer,omitempty"`
-	Departments   []wecom.Department `json:"departments"`
-	Rules         []Rule             `json:"rules"`
-	SyncedAt      *time.Time         `json:"syncedAt,omitempty"`
-	ApplyingUntil *time.Time         `json:"applyingUntil,omitempty"`
-	Incomplete    bool               `json:"incomplete,omitempty"`
+	Issuer           string             `json:"issuer,omitempty"`
+	Departments      []wecom.Department `json:"departments"`
+	Rules            []Rule             `json:"rules"`
+	SyncedAt         *time.Time         `json:"syncedAt,omitempty"`
+	ApplyingUntil    *time.Time         `json:"applyingUntil,omitempty"`
+	Incomplete       bool               `json:"incomplete,omitempty"`
+	PendingRules     []Rule             `json:"pendingRules,omitempty"`
+	DepartmentEpochs map[int64]string   `json:"departmentEpochs,omitempty"`
+	SyncNotice       string             `json:"syncNotice,omitempty"`
 }
 
 type employee struct {
@@ -135,6 +140,7 @@ func (s *Service) organization(w http.ResponseWriter, r *http.Request) {
 		members = append(members, m)
 	}
 	sort.Slice(members, func(i, j int) bool { return members[i].UserID < members[j].UserID })
+	p.state.DepartmentEpochs = nil
 	send(w, struct {
 		organizationState
 		Members  []employee `json:"members"`
@@ -169,6 +175,14 @@ func (s *Service) checkRules(ctx context.Context, p *plan, depts map[int64]bool)
 		sort.Strings(rule.Workers)
 		rule.Teams = slices.Compact(rule.Teams)
 		rule.Workers = slices.Compact(rule.Workers)
+		// Kubernetes omits empty lists on serialization. Normalize these so
+		// an explicit [] in a grant cannot cause writes on every sync.
+		if len(rule.Teams) == 0 {
+			rule.Teams = nil
+		}
+		if len(rule.Workers) == 0 {
+			rule.Workers = nil
+		}
 		for _, name := range rule.Teams {
 			if !teamSet[name] {
 				p.Issues = append(p.Issues, "团队不存在或不在当前实例中，"+name)
@@ -214,6 +228,9 @@ func (s *Service) preview(ctx context.Context, rules []Rule) (*plan, error) {
 	p.Rules = rules
 	if rules == nil {
 		p.Rules = slices.Clone(p.state.Rules)
+		if p.state.Incomplete {
+			p.Rules = slices.Clone(p.state.PendingRules)
+		}
 	}
 	grants, err := s.checkRules(ctx, p, depts)
 	if err != nil {
@@ -294,7 +311,32 @@ func (s *Service) preview(ctx context.Context, rules []Rule) (*plan, error) {
 	return p, nil
 }
 
-func (s *Service) applyPerson(ctx context.Context, h *v1.Human, change directoryChange) error {
+func (s *Service) applyPerson(ctx context.Context, original *v1.Human, change directoryChange) error {
+	if original == nil {
+		return s.writePerson(ctx, nil, change)
+	}
+	// Matrix status updates and finalizer changes can race the preview.
+	// Retry only those conflicts. Never overwrite a concurrent permission
+	// decision, identity change, suspension, or a recreated Human.
+	current := original
+	for attempt := 1; ; attempt++ {
+		err := s.writePerson(ctx, current.DeepCopy(), change)
+		if !apierrors.IsConflict(err) || attempt >= 3 {
+			return err
+		}
+		var fresh v1.Human
+		if err := s.Reader.Get(ctx, client.ObjectKeyFromObject(original), &fresh); err != nil {
+			return err
+		}
+		if !s.owns(&fresh) || !s.managed(&fresh) || !fresh.DeletionTimestamp.IsZero() || original.UID != fresh.UID ||
+			!reflect.DeepEqual(original.Spec, fresh.Spec) || !reflect.DeepEqual(original.Annotations, fresh.Annotations) {
+			return errConflict
+		}
+		current = &fresh
+	}
+}
+
+func (s *Service) writePerson(ctx context.Context, h *v1.Human, change directoryChange) error {
 	m := change.After
 	newHuman := h == nil
 	if newHuman {
@@ -331,6 +373,7 @@ func (s *Service) apply(ctx context.Context, p *plan) error {
 	until := s.now().Add(6 * time.Minute)
 	p.state.ApplyingUntil = &until
 	p.state.Incomplete = true
+	p.state.PendingRules = p.Rules
 	p.state.Issuer = s.Directory.Issuer()
 	if err := s.save(ctx, p.secret, p.state); err != nil {
 		return err
@@ -349,7 +392,17 @@ func (s *Service) apply(ctx context.Context, p *plan) error {
 		s.audit(ctx, "organization_"+change.Action, change.After.Human, fmt.Sprintf("department=%d", change.After.DepartmentID))
 	}
 	now := s.now()
-	state := organizationState{Issuer: s.Directory.Issuer(), Departments: p.Departments, Rules: p.Rules, SyncedAt: &now}
+	// A removed department's numeric ID can later be reused. Keep access
+	// across renames and moves, but never across a deletion and recreation.
+	epochs := make(map[int64]string, len(p.Departments))
+	for _, dept := range p.Departments {
+		epoch := p.state.DepartmentEpochs[dept.ID]
+		if epoch == "" {
+			epoch = randomID()
+		}
+		epochs[dept.ID] = epoch
+	}
+	state := organizationState{Issuer: s.Directory.Issuer(), Departments: p.Departments, Rules: p.Rules, SyncedAt: &now, DepartmentEpochs: epochs}
 	if err := s.save(ctx, p.secret, state); err != nil {
 		return err
 	}
@@ -408,18 +461,38 @@ func (s *Service) automaticSync(ctx context.Context) error {
 		return errConflict
 	}
 	defer s.syncMu.Unlock()
-	p, err := s.preview(ctx, nil)
+	var state organizationState
+	record, err := s.read(ctx,"directory","wecom",&state)
 	if err != nil {
 		return err
+	}
+	if s.Directory == nil || state.Issuer != s.Directory.Issuer() || state.SyncedAt == nil || state.Incomplete {
+		return errors.New("a complete reviewed directory sync is required")
+	}
+	blocked:=func(reason string) error {
+		// Save a generic notice once, without any third-party response or
+		// PII. CAS prevents a failed timer overwriting a newer manual sync.
+		if state.SyncNotice!=reason {
+			state.SyncNotice=reason
+			child,cancel:=context.WithTimeout(context.WithoutCancel(ctx),5*time.Second)
+			defer cancel()
+			if err:=s.save(child,record,state);err!=nil {return err}
+		}
+		return errors.New(reason)
+	}
+	p, err := s.preview(ctx, nil)
+	if err != nil {
+		if errors.Is(err,errConflict) || errors.Is(err,errStore) {return err}
+		return blocked("定时同步未完成，请检查企业微信应用权限及网络并重新预览。")
 	}
 	// Disappearance from the app's visible range is not proof of resignation.
 	// A changed or incomplete scope requires a fresh reviewed preview.
 	if p.state.SyncedAt == nil || p.state.Incomplete || len(p.Issues) > 0 || len(p.Removed) > 0 {
-		return errors.New("a complete reviewed directory sync is required")
+		return blocked("定时同步发现组织或授权异常，请先预览并确认部门和成员变更。")
 	}
 	for _, change := range p.Changes {
 		if change.missing {
-			return errors.New("employees disappeared from the app's visibility scope")
+			return blocked("定时同步发现有成员不再可见，请核对应用可见范围和离职名单。")
 		}
 	}
 	return s.apply(ctx, p)

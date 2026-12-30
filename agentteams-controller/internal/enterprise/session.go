@@ -40,6 +40,18 @@ type sessionRecord struct {
 	session
 	Hash    string `json:"hash"`
 	Binding string `json:"binding"`
+	Parent  string `json:"parent,omitempty"`
+}
+
+type sessionDetails struct {
+	session
+	DisplayName string `json:"displayName"`
+	UserID      string `json:"userId"`
+}
+
+func (r sessionRecord) hasParent(browser sessionRecord) bool {
+	return r.Kind == "api" && r.Parent == browser.ID && browser.Kind == "browser" &&
+		browser.Human == r.Human && browser.Binding == r.Binding && !r.Expires.After(browser.Expires)
 }
 
 func sessionBinding(h *v1.Human) string {
@@ -67,6 +79,17 @@ func (s *Service) lookupSession(ctx context.Context, raw string) (sessionRecord,
 	if err != nil || rec.ID != hash[:32] || subtle.ConstantTimeCompare([]byte(rec.Hash), []byte(hash)) != 1 || !s.now().Before(rec.Expires) {
 		return rec, nil, nil, errSession
 	}
+	// Revocation of a browser session immediately invalidates every token
+	// issued from it, even if a token was being created during logout.
+	if rec.Kind != "browser" {
+		var parent sessionRecord
+		if !sessionID.MatchString(rec.Parent) {
+			return rec, nil, nil, errSession
+		}
+		if _, err := s.read(ctx, "session", rec.Parent, &parent); err != nil || !rec.hasParent(parent) {
+			return rec, nil, nil, errSession
+		}
+	}
 	h, err := s.managedHuman(ctx, rec.Human)
 	if err != nil || rec.Binding != sessionBinding(h) {
 		return rec, nil, nil, errSession
@@ -84,10 +107,14 @@ func (s *Service) Authenticate(ctx context.Context, token string) (*auth.CallerI
 	return auth.ResolveHumanIdentity(ctx, s.Client, s.Namespace, h, h.Status.MatrixUserID)
 }
 
-func (s *Service) newSession(ctx context.Context, h *v1.Human, kind string, expires time.Time) (string, error) {
+func (s *Service) newSession(ctx context.Context, h *v1.Human, parent string, expires time.Time) (string, error) {
 	raw := SessionPrefix + randomID()
 	hash := digest(raw)
-	rec := sessionRecord{session: session{ID: hash[:32], Human: h.Name, Kind: kind, Issued: s.now(), Expires: expires}, Hash: hash, Binding: sessionBinding(h)}
+	kind := "browser"
+	if parent != "" {
+		kind = "api"
+	}
+	rec := sessionRecord{session: session{ID: hash[:32], Human: h.Name, Kind: kind, Issued: s.now(), Expires: expires}, Hash: hash, Binding: sessionBinding(h), Parent: parent}
 	obj, err := s.read(ctx, "session", rec.ID, &sessionRecord{})
 	if err != nil || obj.ResourceVersion != "" {
 		return "", errStore
@@ -164,7 +191,7 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "账号未同步、已停用或主部门已变更，请联系管理员重新同步")
 		return
 	}
-	token, err := s.newSession(ctx, h, "browser", s.now().Add(s.SessionTTL))
+	token, err := s.newSession(ctx, h, "", s.now().Add(s.SessionTTL))
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -199,7 +226,7 @@ func (s *Service) issueToken(w http.ResponseWriter, r *http.Request) {
 	if current.Expires.Before(expires) {
 		expires = current.Expires
 	}
-	token, err := s.newSession(r.Context(), h, "api", expires)
+	token, err := s.newSession(r.Context(), h, current.ID, expires)
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -226,24 +253,62 @@ func (s *Service) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) sessions(w http.ResponseWriter, r *http.Request) {
-	list, err := s.list(r.Context(), "session")
+	out, _, err := s.sessionSnapshot(r.Context())
 	if err != nil {
 		writeFailure(w, err)
 		return
 	}
-	out := []session{}
-	for _, obj := range list {
-		var rec session
-		if json.Unmarshal(obj.Data[documentKey], &rec) != nil {
-			writeFailure(w, errStore)
-			return
-		}
-		if s.now().Before(rec.Expires) {
-			out = append(out, rec)
-		}
-	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Issued.After(out[j].Issued) })
 	send(w, out)
+}
+
+// Use two bounded lists instead of a Human lookup per session. A directory
+// transfer or suspension should immediately disappear from the active list.
+func (s *Service) sessionSnapshot(ctx context.Context) ([]sessionDetails, []*corev1.Secret, error) {
+	list, err := s.list(ctx, "session")
+	if err != nil {
+		return nil, nil, err
+	}
+	users := map[string]*v1.Human{}
+	if len(list) > 0 && s.Directory != nil {
+		var people v1.HumanList
+		if err := s.Reader.List(ctx, &people, s.scope()...); err != nil {
+			return nil, nil, errStore
+		}
+		for i := range people.Items {
+			h := &people.Items[i]
+			if s.managed(h) && h.DeletionTimestamp.IsZero() && !h.Suspended() {
+				users[h.Name] = h
+			}
+		}
+	}
+	records := make([]sessionRecord, len(list))
+	browsers := make(map[string]sessionRecord)
+	for i := range list {
+		rec := &records[i]
+		obj := &list[i]
+		if json.Unmarshal(obj.Data[documentKey], rec) != nil || !sessionID.MatchString(rec.ID) || obj.Name != s.recordName("session", rec.ID) {
+			return nil, nil, errStore
+		}
+		if rec.Kind == "browser" {
+			browsers[rec.ID] = *rec
+		}
+	}
+	active := []sessionDetails{}
+	var stale []*corev1.Secret
+	now := s.now()
+	for i, rec := range records {
+		h := users[rec.Human]
+		if !now.Before(rec.Expires) || rec.Kind != "browser" && !rec.hasParent(browsers[rec.Parent]) ||
+			s.Directory != nil && (h == nil || rec.Binding != sessionBinding(h)) {
+			stale = append(stale, &list[i])
+			continue
+		}
+		if h != nil && h.Status.Phase == "Active" && h.Status.MatrixUserID != "" {
+			active = append(active, sessionDetails{session: rec.session, DisplayName: h.Spec.DisplayName, UserID: h.Spec.IdentitySource.Subject})
+		}
+	}
+	return active, stale, nil
 }
 
 func (s *Service) revokeSession(w http.ResponseWriter, r *http.Request) {
@@ -269,20 +334,13 @@ func (s *Service) revokeSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) purgeSessions(ctx context.Context) error {
-	list, err := s.list(ctx, "session")
+	_, stale, err := s.sessionSnapshot(ctx)
 	if err != nil {
 		return err
 	}
-	for i := range list {
-		obj := &list[i]
-		var rec session
-		if json.Unmarshal(obj.Data[documentKey], &rec) != nil || !sessionID.MatchString(rec.ID) || obj.Name != s.recordName("session", rec.ID) {
+	for _, obj := range stale {
+		if err := s.Client.Delete(ctx, obj); client.IgnoreNotFound(err) != nil {
 			return errStore
-		}
-		if !s.now().Before(rec.Expires) {
-			if err := s.Client.Delete(ctx, obj); client.IgnoreNotFound(err) != nil {
-				return errStore
-			}
 		}
 	}
 	return nil

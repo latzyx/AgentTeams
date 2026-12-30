@@ -58,6 +58,8 @@ type Target struct {
 	Model     string `json:"model,omitempty"`
 	Token     string `json:"token"`
 	HealthURL string `json:"healthUrl,omitempty"`
+	image     string
+	client    *http.Client
 }
 
 func ConfigFromEnv() (*Config, error) {
@@ -101,6 +103,11 @@ func ConfigFromEnv() (*Config, error) {
 			if !namePattern.MatchString(name) || !t.valid() {
 				return nil, errors.New("invalid enterprise upstream declaration, check alias, kind, HTTPS URL, model and token")
 			}
+		}
+	}
+	if raw := os.Getenv("AGENTTEAMS_ENTERPRISE_MANAGED_AGENTS"); raw != "" {
+		if err := c.addManagedAgents(raw); err != nil {
+			return nil, err
 		}
 	}
 	return c, nil
@@ -152,7 +159,7 @@ func New(cfg Config, d Dependencies) *Service {
 		cfg.SessionTTL = 8 * time.Hour
 	}
 	return &Service{Config: cfg, Dependencies: d, inFlight: make(map[string]int), now: func() time.Time { return time.Now().UTC() },
-		http: &http.Client{Timeout: 300 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+		http: upstreamClient(nil)}
 }
 
 func (s *Service) owns(obj client.Object) bool {
@@ -341,6 +348,9 @@ func (s *Service) resources(w http.ResponseWriter, r *http.Request) {
 	}
 	for name, t := range s.Targets {
 		targets[name] = t.Kind
+		if t.image != "" {
+			targets[name] = "managed"
+		}
 	}
 	send(w, map[string]any{"teams": names, "workers": agents, "targets": targets, "wecom": s.Directory != nil, "syncIntervalSeconds": int64(s.SyncInterval.Seconds())})
 }

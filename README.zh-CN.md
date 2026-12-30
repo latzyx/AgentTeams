@@ -494,6 +494,7 @@ python scripts/export-debug-log.py --range 1h
 | [docs/zh-cn/usage/use-cases.md](docs/zh-cn/usage/use-cases.md) | AgentTeams 使用案例：软件交付、研究、内容、故障分析和长期项目协作 |
 | [docs/zh-cn/usage/deployment/local.md](docs/zh-cn/usage/deployment/local.md) | AgentTeams 本地部署指南：实例创建、安装选项、升级与卸载 |
 | [docs/zh-cn/usage/deployment/kubernetes.md](docs/zh-cn/usage/deployment/kubernetes.md) | Kubernetes 部署指南：集群规划、values 文件、模型服务、持久化、Ingress 与运维 |
+| [企业微信接入与 Agent 发布](docs/zh-cn/usage/enterprise.md) | 组织树、单主部门授权、登录会话、MCP 工具、镜像托管、版本发布与回滚 |
 | [docs/zh-cn/usage/deployment/windows.md](docs/zh-cn/usage/deployment/windows.md) | AgentTeams Windows 部署手册 |
 | [docs/zh-cn/usage/manager-guide.md](docs/zh-cn/usage/manager-guide.md) | Manager 使用指南 |
 | [docs/zh-cn/usage/worker-guide.md](docs/zh-cn/usage/worker-guide.md) | Worker 使用指南（含部署与故障排查） |

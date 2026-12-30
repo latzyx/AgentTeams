@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -16,7 +17,6 @@ import (
 
 	v1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
-	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/enterprise/wecom"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/gateway"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
@@ -30,6 +30,7 @@ type release struct {
 	Version     string    `json:"version"`
 	Worker      string    `json:"worker,omitempty"`
 	Target      string    `json:"target,omitempty"`
+	Image       string    `json:"image,omitempty"`
 	Fingerprint string    `json:"fingerprint"`
 	Note        string    `json:"note,omitempty"`
 	CreatedBy   string    `json:"createdBy"`
@@ -62,6 +63,7 @@ type endpointRecord struct {
 	Hashes     map[string]string `json:"hashes"`
 	WorkerKeys map[string]string `json:"workerKeys"`
 	Issuer     string            `json:"issuer,omitempty"`
+	Grants     map[int64]string  `json:"grants,omitempty"`
 }
 
 type change struct {
@@ -98,8 +100,28 @@ func (s *Service) departmentFor(ctx context.Context, c *auth.CallerIdentity) int
 	}
 	return memberDepartment(h)
 }
-func (s *Service) permits(e endpointRecord, dept int64) bool {
-	return dept > 0 && s.Directory != nil && e.Issuer == s.Directory.Issuer() && slices.Contains(e.Departments, dept)
+
+func (s *Service) departmentEpochs(ctx context.Context) (map[int64]string, error) {
+	if s.Directory == nil {
+		return nil, nil
+	}
+	var org organizationState
+	if _, err := s.read(ctx, "directory", "wecom", &org); err != nil {
+		return nil, err
+	}
+	if org.Issuer != s.Directory.Issuer() {
+		return nil, nil
+	}
+	return org.DepartmentEpochs, nil
+}
+
+func (s *Service) currentGrant(e endpointRecord, dept int64, epochs map[int64]string) bool {
+	return dept > 0 && s.Directory != nil && e.Issuer == s.Directory.Issuer() &&
+		epochs[dept] != "" && epochs[dept] == e.Grants[dept]
+}
+
+func (s *Service) permits(e endpointRecord, dept int64, epochs map[int64]string) bool {
+	return s.currentGrant(e, dept, epochs) && slices.Contains(e.Departments, dept)
 }
 
 func (s *Service) endpoints(w http.ResponseWriter, r *http.Request) {
@@ -115,6 +137,11 @@ func (s *Service) endpoints(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []endpoint{}
 	dept := s.departmentFor(r.Context(), c)
+	epochs, err := s.departmentEpochs(r.Context())
+	if err != nil {
+		writeFailure(w, err)
+		return
+	}
 	for _, obj := range list {
 		var rec endpointRecord
 		if json.Unmarshal(obj.Data[documentKey], &rec) != nil || obj.Name != s.recordName("endpoint", rec.Name) {
@@ -123,8 +150,11 @@ func (s *Service) endpoints(w http.ResponseWriter, r *http.Request) {
 		}
 		if c.Role == auth.RoleAdmin {
 			rec.Revision = obj.ResourceVersion
+			rec.Departments = slices.DeleteFunc(rec.Departments, func(id int64) bool {
+				return !s.currentGrant(rec, id, epochs)
+			})
 			out = append(out, rec.endpoint)
-		} else if rec.Enabled && s.permits(rec, dept) {
+		} else if rec.Enabled && s.permits(rec, dept, epochs) {
 			out = append(out, endpoint{Name: rec.Name, Enabled: true, Active: rec.Active})
 		}
 	}
@@ -142,6 +172,7 @@ func (s *Service) gatewayOrigin() (string, error) {
 
 type destination struct {
 	url, host, model, credential, fingerprint, healthURL string
+	client                                               *http.Client
 }
 
 // Stamp what can actually be routed: a specific Worker UID + desired spec
@@ -171,13 +202,20 @@ func (s *Service) resolve(ctx context.Context, v release, credential string) (de
 		if !ok || t.Kind != "remote" || !t.valid() {
 			return d, errors.New("远程 Agent 未配置或已移除")
 		}
-		d = destination{url: t.URL, model: t.Model, credential: t.Token, healthURL: t.HealthURL,
-			fingerprint: digest([]string{t.Kind, t.URL, t.Model, t.HealthURL})}
+		snapshot := []string{t.Kind, t.URL, t.Model, t.HealthURL}
+		if t.image != "" {
+			snapshot = append(snapshot, t.image)
+		}
+		d = destination{url: t.URL, model: t.Model, credential: t.Token, healthURL: t.HealthURL, client: t.client,
+			fingerprint: digest(snapshot)}
 	default:
 		return d, errors.New("请选择一个已发布的 Worker 或远程 Agent")
 	}
 	if v.Fingerprint != "" && v.Fingerprint != d.fingerprint {
 		return destination{}, errors.New("目标配置与版本快照不一致，请新建版本")
+	}
+	if d.client == nil {
+		d.client = s.http
 	}
 	return d, nil
 }
@@ -208,7 +246,7 @@ func (s *Service) ready(ctx context.Context, v release, d destination) error {
 		return errors.New("无法构造健康检查")
 	}
 	req.Header.Set("Authorization", "Bearer "+d.credential)
-	res, err := s.http.Do(req)
+	res, err := d.client.Do(req)
 	if err != nil {
 		return errors.New("目标健康检查连接失败")
 	}
@@ -219,7 +257,7 @@ func (s *Service) ready(ctx context.Context, v release, d destination) error {
 				Code string `json:"code"`
 			} `json:"error"`
 		}
-		if res.StatusCode == 400 && json.NewDecoder(http.MaxBytesReader(nil, res.Body, 4096)).Decode(&result) == nil && result.Error.Code == "invalid_request_error" {
+		if res.StatusCode == 400 && json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&result) == nil && result.Error.Code == "invalid_request_error" {
 			return nil
 		}
 	} else if res.StatusCode >= 200 && res.StatusCode < 300 {
@@ -283,6 +321,7 @@ func (s *Service) changeEndpoint(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		v.Fingerprint = d.fingerprint
+		v.Image = s.Targets[in.Target].image
 		rec.Versions = append(rec.Versions, v)
 		if in.Worker != "" {
 			rec.WorkerKeys[v.Version] = in.WorkerKey
@@ -327,6 +366,7 @@ func (s *Service) changeEndpoint(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "并发数应在 1 至 256 之间")
 			return
 		}
+		rec.Grants = make(map[int64]string)
 		if len(in.Departments) > 0 {
 			var org organizationState
 			if s.Directory == nil {
@@ -342,10 +382,11 @@ func (s *Service) changeEndpoint(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			for _, id := range in.Departments {
-				if !slices.ContainsFunc(org.Departments, func(d wecom.Department) bool { return d.ID == id }) {
+				if org.DepartmentEpochs[id] == "" {
 					fail(w, 400, "部门不存在")
 					return
 				}
+				rec.Grants[id] = org.DepartmentEpochs[id]
 			}
 			rec.Issuer = org.Issuer
 		}

@@ -118,6 +118,7 @@ func (c *Client) Directory(ctx context.Context) (Directory, error) {
 	sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
 	out := Directory{Departments: all, Members: []Member{}}
 	users := map[string]Member{}
+	profiles := map[string]user{}
 	issues := map[string]bool{}
 	for _, d := range all {
 		var page struct {
@@ -132,6 +133,25 @@ func (c *Client) Directory(ctx context.Context) (Directory, error) {
 			return Directory{}, fmt.Errorf("部门 %d 未返回成员列表", d.ID)
 		}
 		for _, u := range page.Users {
+			// Some app scopes omit main_department in the department listing.
+			// Read the authoritative profile once, regardless of how many times
+			// this account appears. Never pick the first department by order.
+			if u.Main == 0 && len(u.Departments) > 1 && u.ID != "" {
+				id := strings.ToLower(u.ID)
+				profile, found := profiles[id]
+				if !found {
+					if err := c.call(ctx, "user/get", url.Values{"userid": {u.ID}}, &profile); err != nil {
+						return Directory{}, fmt.Errorf("成员 %s 的主部门查询失败，%w", id, err)
+					}
+					profiles[id] = profile
+				}
+				if !strings.EqualFold(profile.ID, u.ID) || profile.Status != u.Status ||
+					!slices.Contains(u.Departments, d.ID) || !slices.Contains(u.Departments, profile.Main) {
+					issues[id+" 的主部门无法确认或成员数据有变更，请重新预览"] = true
+					continue
+				}
+				u = profile
+			}
 			person, err := u.member()
 			if err != nil {
 				issues[err.Error()] = true

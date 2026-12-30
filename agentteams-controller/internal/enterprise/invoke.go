@@ -73,7 +73,15 @@ func (s *Service) caller(r *http.Request, rec endpointRecord) (string, string, b
 	if c == nil {
 		return "anonymous", "anonymous", false
 	}
-	return c.Username, c.Role, c.Role == auth.RoleAdmin || s.permits(rec, s.departmentFor(r.Context(), c))
+	if c.Role == auth.RoleAdmin {
+		return c.Username, c.Role, true
+	}
+	dept := s.departmentFor(r.Context(), c)
+	if dept == 0 {
+		return c.Username, c.Role, false
+	}
+	epochs, err := s.departmentEpochs(r.Context())
+	return c.Username, c.Role, err == nil && s.permits(rec, dept, epochs)
 }
 
 func (s *Service) acquire(rec endpointRecord) func() {
@@ -155,7 +163,7 @@ func (s *Service) invoke(w http.ResponseWriter, r *http.Request) {
 	}
 	// Never retry a model invocation, including on a network error. It may
 	// already have consumed tokens or triggered an upstream action.
-	res, err := s.http.Do(req)
+	res, err := d.client.Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			fail(w, 504, "目标响应超时")

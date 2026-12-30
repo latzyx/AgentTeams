@@ -55,7 +55,7 @@ nav button:hover, #exit:hover { background: #22423f; color: white }
 nav button.active { background: #19614f; color: white }
 .account { display: flex; align-items: center; gap: 9px; padding: 17px 4px 4px; border-top: 1px solid #365552; margin-top: auto }
 #user { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: 80px }
-#initial { border-radius: 50%; color: #174e42; background: #b8e4d6; font: 600 14px/1 inherit; font-size: 14px }
+#initial { border-radius: 50%; color: #174e42; background: #b8e4d6; font-weight: 600; line-height: 1; font-size: 14px }
 .account small { color: #97b4ae }
 #exit { margin-left: auto; padding: 7px; font-size: 13px }
 main { margin: 0 auto; width: min(100%,1560px); padding: 0 clamp(20px,3vw,48px) 36px; min-width: 0 }
@@ -88,6 +88,8 @@ th, td { padding: 13px 18px; border-bottom: 1px solid #e8eeec; vertical-align: m
 th { font-size: 12px; color: #536966; font-weight: 550; background: #f5f8f7 }
 tbody tr:hover { background: #fafcfb }
 td strong { font-size: 14px; font-weight: 600 }
+button.member { padding: 0; border: 0; color: var(--accent); font-size: 14px; font-weight: 600; background: transparent }
+button.member:hover { text-decoration: underline }
 td small { margin-top: 3px }
 .pill { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; padding: 3px 9px; color: #556665; background: #edf1f0; border-radius: 20px; white-space: nowrap }
 .pill.good { color: #006e53; background: var(--tint) }

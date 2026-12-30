@@ -228,6 +228,32 @@ unifiedEntry:
 agent:
   podTemplate: {}
 
+# Optional enterprise console and API. All credentials come from existing
+# Secrets in this namespace and are injected into the Controller only.
+enterprise:
+  enabled: false
+  origin: ""                    # HTTPS origin, e.g. https://agents.example.org
+  sessionTTL: "8h"
+  targetsSecret: ""             # optional Secret with the targets.json key
+  # Optional HTTPS chat containers, one immutable alias per release target.
+  # See docs/zh-cn/usage/enterprise.md for the container contract.
+  managedAgents: {}
+  #   support-v1:
+  #     image: registry.example.org/support@sha256:<64 lowercase hex digits>
+  #     model: support
+  #     tokenSecret: support-auth      # key: token
+  #     tlsSecret: support-tls         # keys: tls.crt, tls.key, ca.crt
+  #     configSecret: support-env      # optional application env only
+  #     autoscaling:
+  #       enabled: true
+  #       minReplicas: 1
+  #       maxReplicas: 4
+  #       targetCPU: 70
+  wecom:
+    enabled: false
+    existingSecret: ""          # keys: corpID, agentID, appSecret
+    syncInterval: "0"           # zero disables periodic sync, minimum 5m
+
 # ── Controller (CRD reconciler + worker lifecycle + gateway + credentials) ─
 controller:
   # Preinstalled Localhost profiles for local Codex Manager and Worker Pods only.

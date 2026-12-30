@@ -1,5 +1,7 @@
 # 通过 Higress 发布 Worker 聊天接口
 
+需要企业微信登录、按主部门授权或为多个版本保留同一调用地址时，请同时参考[企业微信接入与 Agent 发布](enterprise.md)。
+
 当前面向内置 Higress 的 Docker 托管 Worker。管理员在 Dashboard 的 Worker 详情中进入「API 发布」。开启后保存一次性显示的调用密钥。每个 Worker 有独立域名，默认是 `<Worker 名>.localhost`。使用本机 Higress 的实际入口端口。外部访问需要提前配置独立域名、DNS 和 HTTPS，并在 Controller 设置 `AGENTTEAMS_WORKER_API_DOMAIN` 为域名后缀。已发布的域名在关闭前保持不变。
 
 ```text

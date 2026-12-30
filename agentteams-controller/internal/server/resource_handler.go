@@ -2441,6 +2441,10 @@ func humanToResponse(h *v1beta1.Human) HumanResponse {
 		Message:           h.Status.Message,
 		ModelAccess:       h.Spec.ModelAccess,
 	}
+	if h.Suspended() {
+		resp.Phase = "Suspended"
+		resp.InitialPassword = ""
+	}
 	if resp.Phase == "" {
 		resp.Phase = "Pending"
 	}

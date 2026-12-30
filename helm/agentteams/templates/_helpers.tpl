@@ -90,6 +90,15 @@ Shared runtime Secret name.
 {{- printf "%s-controller" (include "agentteams.fullname" .) | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
+{{/* Preserve the full Service name used in the managed Agent TLS SAN. */}}
+{{- define "agentteams.managedAgent.name" -}}
+{{- $name := printf "%s-agent-%s" (include "agentteams.fullname" .root) .alias -}}
+{{- if or (gt (len $name) 63) (not (regexMatch "^[a-z][a-z0-9-]*[a-z0-9]$" $name)) -}}
+{{- fail (printf "enterprise.managedAgents Service %s must be a DNS label of at most 63 characters" $name) -}}
+{{- end -}}
+{{- $name -}}
+{{- end }}
+
 {{- define "agentteams.tuwunel.fullname" -}}
 {{- printf "%s-tuwunel" (include "agentteams.fullname" .) | trunc 63 | trimSuffix "-" }}
 {{- end }}

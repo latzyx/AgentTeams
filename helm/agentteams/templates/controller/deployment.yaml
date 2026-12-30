@@ -1,4 +1,6 @@
 {{- $comp := dict "root" . "component" "controller" }}
+{{- $enterprise := .Values.enterprise | default dict }}
+{{- $wecom := $enterprise.wecom | default dict }}
 {{- $tag := include "agentteams.imageTag" (dict "tag" .Values.controller.image.tag "global" .Values.global "root" $) }}
 apiVersion: apps/v1
 kind: Deployment
@@ -47,6 +49,53 @@ spec:
               value: {{ ternary .Values.controller.metrics.bindAddress "0" .Values.controller.metrics.enabled | quote }}
             - name: AGENTTEAMS_CONTROLLER_URL
               value: {{ include "agentteams.controller.internalURL" . | quote }}
+            {{- if $enterprise.enabled }}
+            - name: AGENTTEAMS_ENTERPRISE_ENABLED
+              value: "true"
+            - name: AGENTTEAMS_ENTERPRISE_ORIGIN
+              value: {{ $enterprise.origin | quote }}
+            - name: AGENTTEAMS_ENTERPRISE_SESSION_TTL
+              value: {{ $enterprise.sessionTTL | default "8h" | quote }}
+            {{- with $enterprise.targetsSecret }}
+            - name: AGENTTEAMS_ENTERPRISE_TARGETS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: targets.json
+            {{- end }}
+            {{- if $enterprise.managedAgents }}
+            {{- $inventory := dict }}
+            {{- range $alias, $agent := $enterprise.managedAgents }}
+            {{- $name := include "agentteams.managedAgent.name" (dict "root" $ "alias" $alias) }}
+            {{- $service := printf "%s.%s.svc" $name (include "agentteams.namespace" $) }}
+            {{- $_ := set $inventory $alias (dict "service" $service "image" $agent.image "model" $agent.model) }}
+            {{- $prefix := printf "AGENTTEAMS_MANAGED_%s" ($alias | upper | replace "-" "_") }}
+            - name: {{ $prefix }}_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $agent.tokenSecret | quote }}
+                  key: token
+            - name: {{ $prefix }}_CA
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $agent.tlsSecret | quote }}
+                  key: ca.crt
+            {{- end }}
+            - name: AGENTTEAMS_ENTERPRISE_MANAGED_AGENTS
+              value: {{ $inventory | mustToJson | quote }}
+            {{- end }}
+            {{- if $wecom.enabled }}
+            - name: AGENTTEAMS_WECOM_SYNC_INTERVAL
+              value: {{ $wecom.syncInterval | default "0" | quote }}
+            {{- range $env, $key := dict "CORP_ID" "corpID" "AGENT_ID" "agentID" "SECRET" "appSecret" }}
+            - name: AGENTTEAMS_WECOM_{{ $env }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $wecom.existingSecret | quote }}
+                  key: {{ $key }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.unifiedEntry.enabled }}
             - name: AGENTTEAMS_UNIFIED_ENTRY_ENABLED
               value: "true"

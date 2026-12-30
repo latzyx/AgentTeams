@@ -10,6 +10,22 @@ Validate public values at render time. Supported combinations:
   storage.provider=s3         storage.mode=existing   → external S3 backend (e.g. RustFS)
 */ -}}
 
+{{- $enterprise := .Values.enterprise | default dict -}}
+{{- $wecom := $enterprise.wecom | default dict -}}
+{{- if $enterprise.enabled -}}
+  {{- if not (regexMatch "^https://[^/?#@[:space:]]+/?$" ($enterprise.origin | default "")) -}}
+    {{- fail "enterprise.origin must be a public HTTPS origin without a path" -}}
+  {{- end -}}
+  {{- if $wecom.enabled -}}
+    {{- if not .Values.matrix.appservice.enabled -}}
+      {{- fail "enterprise.wecom requires matrix.appservice.enabled=true" -}}
+    {{- end -}}
+    {{- if not $wecom.existingSecret -}}
+      {{- fail "enterprise.wecom.existingSecret is required for WeCom" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+
 {{- $matrixProvider := .Values.matrix.provider | default "" -}}
 {{- if ne $matrixProvider "tuwunel" -}}
 {{- fail (printf "unsupported matrix.provider %q: only \"tuwunel\" is supported" $matrixProvider) -}}

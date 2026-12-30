@@ -39,6 +39,9 @@ func resolveTeamAdminActor(ctx context.Context, c client.Client, prov service.Hu
 	if err := c.Get(ctx, key, &human); err != nil {
 		return teamAdminActor{}, fmt.Errorf("load team admin human %s/%s: %w", key.Namespace, key.Name, err)
 	}
+	if human.Suspended() {
+		return teamAdminActor{}, fmt.Errorf("team administrator %s is suspended, assign an active administrator", human.Name)
+	}
 
 	identity, err := humanidentity.ResolveHuman(&human.Spec, human.Name, humanidentity.Deps{Provisioner: prov})
 	if err != nil {
