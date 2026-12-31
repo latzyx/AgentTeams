@@ -27,8 +27,9 @@ const (
 // Security: transactions are authenticated by verifying the hs_token
 // supplied at registration time. No K8s auth middleware is involved.
 type AppserviceHandler struct {
-	onRunFailure func(matrixEvent)
-	hsToken      string
+	onRunFailure  func(matrixEvent)
+	onRoomMessage func(ctx context.Context, roomID, sender, body, eventID string)
+	hsToken       string
 	router       *service.MessageWakeRouter
 	now          func() time.Time
 	seen         *lru.Cache // event identity -> expiry, constant-time eviction at capacity
@@ -140,6 +141,13 @@ func (h *AppserviceHandler) HandleTransactions(w http.ResponseWriter, r *http.Re
 					"eventID", event.EventID, "sender", event.Sender, "target", target)
 				wakeFailed = true
 			}
+		}
+		if h.onRoomMessage != nil && event.Type == "m.room.message" && strings.TrimSpace(event.Content.Body) != "" &&
+			len(event.Content.Progress) == 0 && len(event.Content.Internal) == 0 &&
+			len(event.Content.Control) == 0 && len(event.Content.Edit) == 0 {
+			relayCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			h.onRoomMessage(relayCtx, event.RoomID, event.Sender, event.Content.Body, event.EventID)
+			cancel()
 		}
 	}
 

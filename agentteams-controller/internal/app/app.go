@@ -28,6 +28,7 @@ import (
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/enterprise"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/executor"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/gateway"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/im"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/initializer"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/matrix"
 	agentteamsmetrics "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/metrics"
@@ -114,6 +115,7 @@ type App struct {
 	envBuilder    *service.WorkerEnvBuilder
 	managerConfig *service.ManagerConfigStore
 	enterprise    *enterprise.Service
+	im            *im.Service
 }
 
 // New constructs the entire application dependency graph and wires everything
@@ -586,6 +588,27 @@ func (a *App) initAuth(ctx context.Context) error {
 		logger.Info("enterprise API disabled (set AGENTTEAMS_ENTERPRISE_ENABLED=1 to enable)")
 	}
 
+	imCfg := im.LoadConfig()
+	if imCfg.Enabled {
+		var imStore im.Store = im.NewMemoryStore()
+		var imSecrets im.SecretStore = im.NewMemorySecretStore()
+		if a.oss != nil {
+			imStore = &im.OSSStore{OSS: a.oss}
+			imSecrets = &im.OSSSecretStore{OSS: a.oss}
+		}
+		seeds, err := imCfg.LoadSeeds()
+		if err != nil {
+			return fmt.Errorf("load IM configuration: %w", err)
+		}
+		a.im = im.NewService(imCfg, imStore, imSecrets)
+		if err := a.im.SeedChannels(ctx, seeds); err != nil {
+			return fmt.Errorf("seed IM channels: %w", err)
+		}
+		logger.Info("IM channels enabled", "configuredChannels", len(seeds), "mock", imCfg.MockMode)
+	} else {
+		logger.Info("IM channels disabled (set AGENTTEAMS_IM_ENABLED=1 to enable)")
+	}
+
 	if a.restCfg != nil {
 		var err error
 		a.k8sClient, err = kubernetes.NewForConfig(a.restCfg)
@@ -953,6 +976,7 @@ func (a *App) initHTTPServer(_ context.Context) error {
 		PromptOriginPublicKey: a.cfg.PromptOriginPublicKey,
 		Provisioner:           a.provisioner,
 		Enterprise:            a.enterprise,
+		IM:                    a.im,
 
 		AdminPasswordRotation: a.adminPasswordRotation(),
 

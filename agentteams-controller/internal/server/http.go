@@ -18,6 +18,8 @@ import (
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/enterprise"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/gateway"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/httputil"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/im"
+	_ "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/im/adapters/all"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/matrix"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/proxy"
@@ -59,6 +61,7 @@ type ServerDeps struct {
 	PromptOriginPublicKey string
 	Provisioner           *service.Provisioner // for Matrix token refresh
 	Enterprise            *enterprise.Service  // enterprise edition API (SSO/org, sessions, releases, MCP grants, cloud)
+	IM                    *im.Service          // configurable IM channels (feature flag AGENTTEAMS_IM_ENABLED=1)
 
 	AdminPasswordRotation *credentials.AdminPasswordRotation
 
@@ -213,6 +216,12 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 	// One shared audit client: resource mutations (human updates, capability
 	// changes) and approval OFF transitions append to the same durable trail.
 	auditClient := audit.NewClient(deps.OSS)
+	if deps.IM != nil {
+		deps.IM.SetAudit(auditClient)
+		if deps.IM.Deliverer() == nil {
+			deps.IM.SetDeliverer(NewMatrixDeliverer(deps))
+		}
+	}
 	rh := NewResourceHandler(deps.Client, deps.Namespace, deps.Backend, deps.ControllerName, auditClient).WithOSS(deps.OSS).WithAPIReader(deps.APIReader)
 	rh.workerEnvBuilder = deps.WorkerEnvBuilder
 	rh.defaultWorkerRuntime = deps.DefaultWorkerRuntime
@@ -723,9 +732,32 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 		router := service.NewMessageWakeRouter(deps.Client, deps.Namespace, rooms, deps.OSS)
 		asEvents := NewAppserviceHandler(deps.MatrixConfig.AppServiceHSToken, router)
 		asEvents.onRunFailure = taskHandler.observeRunFailure
+		if deps.IM != nil && deps.IM.Enabled() {
+			asEvents.onRoomMessage = func(ctx context.Context, roomID, sender, body, eventID string) {
+				if err := deps.IM.RelayFromMatrix(ctx, roomID, sender, body, eventID); err != nil {
+					log.FromContext(ctx).Error(err, "IM relay from Matrix failed", "roomID", roomID)
+				}
+			}
+		}
 		mux.Handle("PUT /_matrix/app/v1/transactions/{txnId}", http.HandlerFunc(asEvents.HandleTransactions))
 		mux.Handle("GET /_matrix/app/v1/users/{userId}", http.HandlerFunc(asEvents.HandleUserQuery))
 		mux.Handle("GET /_matrix/app/v1/rooms/{roomAlias}", http.HandlerFunc(asEvents.HandleRoomQuery))
+	}
+
+	// --- Configurable IM channels (feature flag, default off) ---
+	if deps.IM != nil && deps.IM.Enabled() {
+		imh := im.NewHandler(deps.IM)
+		// Public: feature probe and signed platform callbacks.
+		mux.HandleFunc("GET /api/v1/im/options", imh.Options)
+		mux.HandleFunc("GET /api/v1/im/webhook/{id}", imh.Callback)
+		mux.HandleFunc("POST /api/v1/im/webhook/{id}", imh.Callback)
+		// Admin: channel configuration, health, explicit outbound.
+		mux.Handle("GET /api/v1/im/channels", mw.Authenticate(http.HandlerFunc(imh.ListChannels)))
+		mux.Handle("GET /api/v1/im/channels/{id}", mw.Authenticate(http.HandlerFunc(imh.GetChannel)))
+		mux.Handle("PUT /api/v1/im/channels/{id}", mw.Authenticate(http.HandlerFunc(imh.PutChannel)))
+		mux.Handle("DELETE /api/v1/im/channels/{id}", mw.Authenticate(http.HandlerFunc(imh.DeleteChannel)))
+		mux.Handle("GET /api/v1/im/channels/{id}/health", mw.Authenticate(http.HandlerFunc(imh.ChannelHealth)))
+		mux.Handle("POST /api/v1/im/messages", mw.Authenticate(http.HandlerFunc(imh.SendMessage)))
 	}
 
 	// --- Enterprise edition API ---

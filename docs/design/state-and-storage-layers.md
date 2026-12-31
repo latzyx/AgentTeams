@@ -50,6 +50,8 @@ created by optional components.
 | `control/coordination/{pending,completed}/…`, `control/task-native/…` | Controller | durable Matrix delivery queue and native-operation idempotency ledger (`agentteams-controller/internal/server/coordination_outbox.go`; `agentteams-controller/internal/server/task_native_operation.go`) |
 | `enterprise/state.json` | Controller (enterprise API, opt-in) | Single enterprise state document (organization, policies, endpoints, cloud registries, autoscale policy) written with ETag conditional PUT (`agentteams-controller/internal/enterprise/store.go`). Temporary non-CRD model; see `docs/design/enterprise.md`. |
 | `enterprise/secrets/<ref>.json` | Controller (enterprise API, opt-in) | Write-only Endpoint Worker invocation keys referenced by `enterprise/state.json` (`agentteams-controller/internal/enterprise/secrets.go`). |
+| `im/state.json` | Controller (IM channels, opt-in) | Single IM channel configuration document (channels without credential values, room reply bindings) written with ETag conditional PUT (`agentteams-controller/internal/im/store.go`). See `docs/design/im-integration.md`. |
+| `im/secrets/<ref>.json` | Controller (IM channels, opt-in) | Write-only channel credential maps referenced by `im/state.json` (`agentteams-controller/internal/im/store.go`). |
 
 ## 3. Controller resources
 
@@ -68,6 +70,7 @@ live status or replace a database or cluster backup.
 |---|---|
 | Bucket loss | Restore the bucket, including task metadata, artifacts and delivery records from a consistent point. Verify references and pending work before restarting writers. |
 | Enterprise state loss | When the enterprise API is enabled, restore `enterprise/state.json` **and** `enterprise/secrets/` together from the same bucket point; a state document with missing secret objects breaks Worker invocation key lookup. |
+| IM channel state loss | When `AGENTTEAMS_IM_ENABLED=1`, restore `im/state.json` **and** `im/secrets/` together from the same bucket point (or re-seed from `AGENTTEAMS_IM_CONFIG` / `AGENTTEAMS_IM_CHANNELS`); missing secret objects leave channels unconfigured and callbacks fail closed. |
 | Embedded volume loss | Restore the Controller database and any other services sharing that volume. Check the actual mounts before assuming MinIO or Matrix data survived. |
 | Cluster resource loss | Recover resources and their backing secrets from the cluster backup. Verify identities against the object keys before reconciling. |
 | Manager or Worker replacement | Restore local-only files from the corresponding volume, refresh credential bindings and check the mirrored workspace. |
