@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
@@ -756,5 +757,232 @@ func TestWeComHTTPHandshake(t *testing.T) {
 	}
 	if _, _, err := svc.ExchangeTicket(ctx, ticket); err == nil {
 		t.Fatal("ticket must be single-use across HTTP exchange")
+	}
+}
+
+func TestOffboardedMemberSessionIsRejected(t *testing.T) {
+	ctx := context.Background()
+	svc, k8s := testService(t)
+	rules := []Rule{{DepartmentID: 1, PermissionLevel: 1}}
+	plan, err := svc.Preview(ctx, &rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Sync(ctx, plan.Revision, &rules, false); err != nil {
+		t.Fatal(err)
+	}
+	ticket, err := svc.CompleteLogin(ctx, "mock:wecom-admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, session, err := svc.ExchangeTicket(ctx, ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := payload["token"].(string)
+	identity, err := svc.Authenticate(ctx, token)
+	if err != nil || identity.Role != authpkg.RoleAdmin {
+		t.Fatalf("expected admin session before offboarding: %+v err=%v", identity, err)
+	}
+	apiSession, err := svc.IssueAPIToken(identity, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Directory drops wecom-admin and the sync offboards the member.
+	svc.dir = &mutableDirectory{
+		departments: []Department{{ID: 1, ParentID: 0, Name: "总部"}, {ID: 2, ParentID: 1, Name: "产品与研发"}, {ID: 3, ParentID: 1, Name: "运营"}},
+		users: []Identity{
+			{UserID: "lin", Name: "林晓", MainDepartment: 2, Active: true},
+			{UserID: "chen", Name: "陈默", MainDepartment: 3, Active: true},
+		},
+	}
+	plan2, err := svc.Preview(ctx, &rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Sync(ctx, plan2.Revision, &rules, true); err != nil {
+		t.Fatal(err)
+	}
+	var human v1beta1.Human
+	if err := k8s.Get(ctx, client.ObjectKey{Name: "wecom-wecom-admin", Namespace: "default"}, &human); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected offboarded Human CR to be deleted, got %v", err)
+	}
+	if _, err := svc.Authenticate(ctx, token); err == nil {
+		t.Fatal("offboarded member browser token still authenticates")
+	}
+	if _, err := svc.Authenticate(ctx, apiSession.Token); err == nil {
+		t.Fatal("offboarded member derived API token still authenticates")
+	}
+	for _, view := range svc.ListSessions() {
+		if view.ID == session.ID || view.ID == apiSession.ID {
+			t.Fatalf("offboarded member session still listed: %+v", view)
+		}
+	}
+
+	// Even if a Human CR is removed outside sync, the session is rejected.
+	rules2 := []Rule{{DepartmentID: 2, PermissionLevel: 1}}
+	plan3, err := svc.Preview(ctx, &rules2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Sync(ctx, plan3.Revision, &rules2, true); err != nil {
+		t.Fatal(err)
+	}
+	ticketLin, err := svc.CompleteLogin(ctx, "mock:lin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadLin, _, err := svc.ExchangeTicket(ctx, ticketLin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linToken := payloadLin["token"].(string)
+	if _, err := svc.Authenticate(ctx, linToken); err != nil {
+		t.Fatalf("expected active lin session: %v", err)
+	}
+	if err := k8s.Delete(ctx, &v1beta1.Human{ObjectMeta: metav1.ObjectMeta{Name: "wecom-lin", Namespace: "default"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Authenticate(ctx, linToken); err == nil {
+		t.Fatal("token still authenticates after Human CR was removed")
+	}
+}
+
+func TestControllerAdminAPITokenKeepsAdminRole(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := testService(t)
+	caller := &authpkg.CallerIdentity{Role: authpkg.RoleAdmin, Username: "admin"}
+	sess, err := svc.IssueAPIToken(caller, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.PermissionLevel != 1 {
+		t.Fatalf("expected admin permission level 1, got %d", sess.PermissionLevel)
+	}
+	identity, err := svc.Authenticate(ctx, sess.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if identity.Role != authpkg.RoleAdmin || identity.HumanPermissionLevel != 1 {
+		t.Fatalf("expected admin identity, got %+v", identity)
+	}
+}
+
+func TestEndpointPublishHealthPreflight(t *testing.T) {
+	ctx := context.Background()
+	resetEndpointSemaphoresForTest()
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL + "/v1/chat/completions"
+	dead.Close()
+	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer live.Close()
+	cfg := Config{
+		Enabled: true,
+		Targets: map[string]TargetConfig{
+			"dead-remote": {Kind: "remote", URL: deadURL},
+			"live-remote": {Kind: "remote", URL: live.URL},
+		},
+	}
+	k8s := fake.NewClientBuilder().WithScheme(testScheme(t)).Build()
+	svc := NewService(cfg, NewMemoryStore(), k8s, "default", "")
+	admin := &authpkg.CallerIdentity{Role: authpkg.RoleAdmin, Username: "admin"}
+
+	staged, err := svc.MutateEndpoint(ctx, "dead-ep", EndpointRequest{Action: "stage", Version: "v0.1", Target: "dead-remote"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadRevision := staged["revision"].(string)
+	_, err = svc.MutateEndpoint(ctx, "dead-ep", EndpointRequest{Action: "publish", Version: "v0.1", Revision: deadRevision})
+	if err == nil {
+		t.Fatal("publish succeeded against an unreachable target")
+	}
+	if status := errorStatus(t, err); status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unhealthy target, got %d", status)
+	}
+	state, err := svc.store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ep := state.Endpoints["dead-ep"]; ep == nil || ep.Active != "" {
+		t.Fatalf("unhealthy publish must not activate version: %+v", ep)
+	}
+
+	stagedLive, err := svc.MutateEndpoint(ctx, "live-ep", EndpointRequest{Action: "stage", Version: "v0.1", Target: "live-remote"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveRevision := stagedLive["revision"].(string)
+	if _, err := svc.MutateEndpoint(ctx, "live-ep", EndpointRequest{Action: "publish", Version: "v0.1", Revision: liveRevision}); err != nil {
+		t.Fatalf("publish against healthy target failed: %v", err)
+	}
+	list, err := svc.ListEndpoints(ctx, admin)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("unexpected endpoint list: %+v err=%v", list, err)
+	}
+}
+
+func TestAutoscaleReportsActiveRequests(t *testing.T) {
+	ctx := context.Background()
+	resetEndpointSemaphoresForTest()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		close(started)
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer upstream.Close()
+	cfg := Config{
+		Enabled: true,
+		Targets: map[string]TargetConfig{
+			"slow-remote": {Kind: "remote", URL: upstream.URL},
+		},
+	}
+	k8s := fake.NewClientBuilder().WithScheme(testScheme(t)).Build()
+	svc := NewService(cfg, NewMemoryStore(), k8s, "default", "")
+	staged, err := svc.MutateEndpoint(ctx, "slow-ep", EndpointRequest{Action: "stage", Version: "v0.1", Target: "slow-remote"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.MutateEndpoint(ctx, "slow-ep", EndpointRequest{Action: "publish", Version: "v0.1", Revision: staged["revision"].(string)}); err != nil {
+		t.Fatal(err)
+	}
+	admin := &authpkg.CallerIdentity{Role: authpkg.RoleAdmin, Username: "admin"}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := svc.ChatCompletions(ctx, "slow-ep", []byte(`{"messages":[{"role":"user","content":"hi"}]}`), admin)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream request did not start")
+	}
+	status, err := svc.GetAutoscale(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.ActiveRequests != 1 {
+		t.Fatalf("expected activeRequests=1 while in flight, got %+v", status)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	status, err = svc.GetAutoscale(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.ActiveRequests != 0 {
+		t.Fatalf("expected activeRequests=0 after completion, got %+v", status)
 	}
 }

@@ -143,7 +143,10 @@ external callers.
   derived API tokens.
 - `POST /session/token` -> `{"token":"ates_...","expires":"RFC3339"}`; max
   30 minutes, bounded by the parent browser session lifetime.
-- `GET /autoscale` -> `{"policy":{"enabled","minWorkers","maxWorkers","targetConcurrency","scaleIntervalSeconds"},"activeSessions","activeRequests","workers","desiredWorkers"}`.
+- `GET /autoscale` -> `{"policy":{"enabled","minWorkers","maxWorkers","targetConcurrency","scaleIntervalSeconds"},"activeSessions","activeRequests","workers","desiredWorkers"}`
+  (`activeRequests` is the live in-flight chat-completions count per
+  controller instance; `workers` is a mock scaler placeholder and stays 0 in
+  the local adapter).
 - `PUT /autoscale` -> updates the policy (validation 400 on invalid ranges).
 - `POST /autoscale/evaluate` -> re-evaluates desired replicas (mock scaler
   adapter; desired = clamp(ceil(activeSessions / targetConcurrency), min, max)).
@@ -204,7 +207,9 @@ Write-only fields (`workerKey`, key hashes) are never returned.
     exist and have Worker API publication enabled). New endpoints start with
     `maxConcurrent=8`.
   - `publish`: `{version, revision}` requires the target to pass health
-    preflight; sets `previous` to the prior active version and enables traffic.
+    preflight (a bounded-timeout probe of the target URL; unreachable hosts or
+    5xx responses reject the publish with 400); sets `previous` to the prior
+    active version and enables traffic.
   - `rollback`: `{revision}` republishes `previous`.
   - `disable`: `{revision}` stops new requests (keys are retained).
   - `worker-key`: `{version, workerKey, revision}` rotates the stored Worker key.

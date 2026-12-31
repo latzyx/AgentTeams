@@ -385,13 +385,45 @@ func (s *Service) checkVersionHealthy(ctx context.Context, state *State, version
 		}
 		return nil
 	case version.Target != "":
-		if _, err := s.findTarget(ctx, state, version.Target); err != nil {
+		target, err := s.findTarget(ctx, state, version.Target)
+		if err != nil {
 			return err
+		}
+		if target.URL != "" {
+			if err := s.checkTargetHealthy(ctx, target); err != nil {
+				return errorf(http.StatusBadRequest, "部署目标健康检查未通过：%v", err)
+			}
 		}
 		return nil
 	default:
 		return errorf(http.StatusBadRequest, "版本未绑定部署目标")
 	}
+}
+
+// checkTargetHealthy probes a remote/managed target URL with a short bounded
+// timeout. Any reachable HTTP response below 500 (including 401/404/405 from
+// servers that only implement POST chat completions) passes; connection
+// errors, timeouts and 5xx responses fail the publish preflight.
+func (s *Service) checkTargetHealthy(ctx context.Context, target TargetConfig) error {
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, target.URL, nil)
+	if err != nil {
+		return err
+	}
+	if target.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+target.Token)
+	}
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 500 {
+		return fmt.Errorf("目标返回 HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 // findTarget resolves the deployment target metadata from configuration and
@@ -453,6 +485,20 @@ func acquireEndpointSlot(name string, limit int) (func(), bool) {
 	}
 }
 
+// acquireEndpointSlot reserves one concurrency slot and tracks the in-flight
+// request on the service for autoscale reporting.
+func (s *Service) acquireEndpointSlot(name string, limit int) (func(), bool) {
+	release, ok := acquireEndpointSlot(name, limit)
+	if !ok {
+		return nil, false
+	}
+	s.activeRequests.Add(1)
+	return func() {
+		s.activeRequests.Add(-1)
+		release()
+	}, true
+}
+
 func resetEndpointSemaphoresForTest() {
 	semMu.Lock()
 	semMap = map[string]chan struct{}{}
@@ -511,7 +557,7 @@ func (s *Service) ChatCompletions(ctx context.Context, name string, body []byte,
 	if !ok {
 		return nil, http.StatusServiceUnavailable, errorf(http.StatusServiceUnavailable, "服务尚未发布")
 	}
-	release, acquired := acquireEndpointSlot(name, maxConcurrent)
+	release, acquired := s.acquireEndpointSlot(name, maxConcurrent)
 	if !acquired {
 		return nil, http.StatusTooManyRequests, errorf(http.StatusTooManyRequests, "并发请求已达上限")
 	}

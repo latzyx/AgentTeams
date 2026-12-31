@@ -90,6 +90,12 @@ func (s *Service) Sync(ctx context.Context, revision string, rules *[]Rule, conf
 		_ = s.store.Save(ctx, state)
 		return nil, errorf(http.StatusInternalServerError, "同步未完成：%v", err)
 	}
+	// Offboarded/suspended members lose every existing session immediately.
+	for _, change := range plan.Changes {
+		if !change.After.Active && change.After.Human != "" {
+			s.revokeSessionsForUser(change.After.Human)
+		}
+	}
 	for i := range members {
 		if members[i].Active {
 			members[i].Phase = "Active"

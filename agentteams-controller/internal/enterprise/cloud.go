@@ -395,6 +395,8 @@ func (s *Service) EvaluateAutoscale(ctx context.Context) (*AutoscaleStatus, erro
 
 func (s *Service) autoscaleStatus(ctx context.Context, state *State) *AutoscaleStatus {
 	activeSessions := len(s.ListSessions())
+	// workers is a mock scaler placeholder (0) in the local adapter; desired
+	// workers is computed from active sessions and the policy.
 	workers := 0
 	policy := state.Autoscale
 	desired := policy.MinWorkers
@@ -411,6 +413,7 @@ func (s *Service) autoscaleStatus(ctx context.Context, state *State) *AutoscaleS
 	return &AutoscaleStatus{
 		Policy:         policy,
 		ActiveSessions: activeSessions,
+		ActiveRequests: int(s.activeRequests.Load()),
 		Workers:        workers,
 		DesiredWorkers: desired,
 	}

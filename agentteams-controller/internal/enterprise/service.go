@@ -13,11 +13,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -65,6 +67,10 @@ type Session struct {
 	Issued          time.Time
 	Expires         time.Time
 	MatrixToken     string
+	// HumanBound marks sessions tied to a Human CR (WeCom browser sessions and
+	// the API tokens derived from them). Authentication re-reads the Human CR
+	// and fails when it has been removed (offboarding/suspension).
+	HumanBound bool
 }
 
 type loginTicket struct {
@@ -93,6 +99,10 @@ type Service struct {
 	OSS oss.StorageClient
 
 	httpClient *http.Client
+
+	// activeRequests counts in-flight chat-completions requests admitted by the
+	// endpoint concurrency gates.
+	activeRequests atomic.Int64
 
 	// MatrixToken optionally obtains a Matrix access token for a Human so the
 	// enterprise /matrix proxy can forward Matrix CS API calls. nil in mock
@@ -210,6 +220,7 @@ func (s *Service) createBrowserSession(userName, displayName, matrixUserID strin
 		Workers:         append([]string(nil), workers...),
 		Expires:         now.Add(sessionTTL),
 		MatrixToken:     matrixToken,
+		HumanBound:      true,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -244,10 +255,18 @@ func (s *Service) IssueAPIToken(caller *authpkg.CallerIdentity, rawToken string)
 	matrixUserID := caller.MatrixUserID
 	teams := append([]string(nil), caller.Teams...)
 	workers := append([]string(nil), caller.AccessibleWorkers...)
+	level := caller.HumanPermissionLevel
+	if caller.Role == authpkg.RoleAdmin {
+		// Controller/TokenReview admin identities carry no Human permission
+		// level; keep the derived token an administrator.
+		level = 1
+	}
+	humanBound := caller.Role == authpkg.RoleHuman || (caller.Role == authpkg.RoleAdmin && caller.HumanPermissionLevel == 1)
 	if parent := s.sessionByToken(rawToken); parent != nil {
 		parentID = parent.ID
 		displayName = parent.DisplayName
 		matrixUserID = parent.MatrixUserID
+		humanBound = parent.HumanBound
 		if parent.Expires.Before(expires) {
 			expires = parent.Expires
 		}
@@ -263,10 +282,11 @@ func (s *Service) IssueAPIToken(caller *authpkg.CallerIdentity, rawToken string)
 		UserName:        caller.Username,
 		DisplayName:     displayName,
 		MatrixUserID:    matrixUserID,
-		PermissionLevel: caller.HumanPermissionLevel,
+		PermissionLevel: level,
 		Teams:           teams,
 		Workers:         workers,
 		Expires:         expires,
+		HumanBound:      humanBound,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -365,7 +385,7 @@ func (s *Service) Authenticate(ctx context.Context, token string) (*authpkg.Call
 	if sess == nil {
 		return nil, errors.New("enterprise session expired or revoked")
 	}
-	return s.identityForSession(ctx, sess), nil
+	return s.identityForSession(ctx, sess)
 }
 
 func (s *Service) authenticateEndpointKey(ctx context.Context, token string) (*authpkg.CallerIdentity, error) {
@@ -390,18 +410,23 @@ func (s *Service) authenticateEndpointKey(ctx context.Context, token string) (*a
 }
 
 // identityForSession resolves the caller identity, preferring the current
-// Human CR so permission changes apply to existing sessions immediately.
-func (s *Service) identityForSession(ctx context.Context, sess *Session) *authpkg.CallerIdentity {
+// Human CR so permission changes and offboarding apply to existing sessions
+// immediately. Sessions bound to a Human CR are rejected once that CR is gone.
+func (s *Service) identityForSession(ctx context.Context, sess *Session) (*authpkg.CallerIdentity, error) {
 	level := sess.PermissionLevel
 	teams := append([]string(nil), sess.Teams...)
 	workers := append([]string(nil), sess.Workers...)
-	if s.client != nil && sess.UserName != "" {
+	if s.client != nil && sess.UserName != "" && sess.HumanBound {
 		var human humanLookup
-		if err := s.client.Get(ctx, client.ObjectKey{Name: sess.UserName, Namespace: s.namespace}, &human); err == nil {
-			level = human.Spec.PermissionLevel
-			teams = append([]string(nil), human.Spec.AccessibleTeams...)
-			workers = append([]string(nil), human.Spec.AccessibleWorkers...)
+		if err := s.client.Get(ctx, client.ObjectKey{Name: sess.UserName, Namespace: s.namespace}, &human); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, errors.New("企业账号已停用或移除")
+			}
+			return nil, err
 		}
+		level = human.Spec.PermissionLevel
+		teams = append([]string(nil), human.Spec.AccessibleTeams...)
+		workers = append([]string(nil), human.Spec.AccessibleWorkers...)
 	}
 	matrixUserID := sess.MatrixUserID
 	if matrixUserID == "" {
@@ -414,7 +439,7 @@ func (s *Service) identityForSession(ctx context.Context, sess *Session) *authpk
 			Username:             sess.UserName,
 			MatrixUserID:         matrixUserID,
 			HumanPermissionLevel: 1,
-		}
+		}, nil
 	case 2:
 		return &authpkg.CallerIdentity{
 			Role:                 authpkg.RoleHuman,
@@ -422,7 +447,7 @@ func (s *Service) identityForSession(ctx context.Context, sess *Session) *authpk
 			MatrixUserID:         matrixUserID,
 			HumanPermissionLevel: 2,
 			Teams:                teams,
-		}
+		}, nil
 	default:
 		return &authpkg.CallerIdentity{
 			Role:                 authpkg.RoleHuman,
@@ -430,6 +455,38 @@ func (s *Service) identityForSession(ctx context.Context, sess *Session) *authpk
 			MatrixUserID:         matrixUserID,
 			HumanPermissionLevel: 3,
 			AccessibleWorkers:    workers,
+		}, nil
+	}
+}
+
+// revokeSessionsForUser removes every session (browser and derived API
+// tokens) owned by the given Human CR name.
+func (s *Service) revokeSessionsForUser(userName string) {
+	if userName == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleanupLocked(time.Now())
+	removed := map[string]bool{}
+	for _, sess := range s.sessions {
+		if sess.UserName == userName {
+			removed[sess.ID] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, sess := range s.sessions {
+			if sess.ParentID != "" && removed[sess.ParentID] && !removed[sess.ID] {
+				removed[sess.ID] = true
+				changed = true
+			}
+		}
+	}
+	for token, sess := range s.sessions {
+		if removed[sess.ID] {
+			delete(s.sessions, token)
+			delete(s.byID, sess.ID)
 		}
 	}
 }
