@@ -386,7 +386,7 @@ func (h *Handler) SessionToken(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	session, err := h.svc.IssueAPIToken(caller, bearer(r))
+	session, err := h.svc.IssueAPITokenContext(r.Context(), caller, bearer(r))
 	if err != nil {
 		writeErr(w, errorf(http.StatusUnauthorized, "%s", err.Error()))
 		return

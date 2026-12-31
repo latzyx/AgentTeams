@@ -117,6 +117,18 @@ func (s *Service) MutateEndpoint(ctx context.Context, name string, req EndpointR
 	if !endpointNamePattern.MatchString(name) {
 		return nil, errorf(http.StatusBadRequest, "名称需以小写字母开头，只能含小写字母、数字及连字符")
 	}
+	// Health probes can take up to several seconds against an unresponsive
+	// target. Run them before acquiring stateMu so unrelated state operations
+	// are not blocked; the state revision is re-validated under the lock
+	// before the publish/rollback commits.
+	var preflightHealth endpointHealthSnapshot
+	if req.Action == "publish" || req.Action == "rollback" {
+		snap, err := s.preflightEndpointHealth(ctx, name, req)
+		if err != nil {
+			return nil, err
+		}
+		preflightHealth = snap
+	}
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	state, err := s.store.Load(ctx)
@@ -214,8 +226,12 @@ func (s *Service) MutateEndpoint(ctx context.Context, name string, req EndpointR
 		if !ok {
 			return nil, errorf(http.StatusBadRequest, "版本不存在")
 		}
-		if err := s.checkVersionHealthy(ctx, state, entry); err != nil {
+		currentHealth, err := s.versionHealthSpec(ctx, state, entry)
+		if err != nil {
 			return nil, err
+		}
+		if currentHealth != preflightHealth {
+			return nil, errorf(http.StatusConflict, "配置已变化，请刷新")
 		}
 		if ep.Active != "" && ep.Active != version {
 			ep.Previous = ep.Active
@@ -368,36 +384,85 @@ func departmentExists(departments []Department, id int) bool {
 	return false
 }
 
-func (s *Service) checkVersionHealthy(ctx context.Context, state *State, version EndpointVersion) error {
+// endpointHealthSnapshot captures the deployment target a health probe ran
+// against so the commit under stateMu can detect target changes that happened
+// while the probe was running.
+type endpointHealthSnapshot struct {
+	Worker    string
+	Target    string
+	TargetURL string
+}
+
+// versionHealthSpec resolves the deployment target identity of a release
+// version without performing any network probe.
+func (s *Service) versionHealthSpec(ctx context.Context, state *State, version EndpointVersion) (endpointHealthSnapshot, error) {
 	switch {
 	case version.Worker != "":
-		var worker v1beta1.Worker
-		if err := s.client.Get(ctx, client.ObjectKey{Name: version.Worker, Namespace: s.namespace}, &worker); err != nil {
-			return errorf(http.StatusBadRequest, "Worker 不存在")
-		}
-		if version.WorkerKey == "" {
-			return errorf(http.StatusBadRequest, "缺少 Worker API 调用密钥")
-		}
-		if s.WorkerEndpoint != nil {
-			if _, err := s.WorkerEndpoint(ctx, version.Worker); err != nil {
-				return errorf(http.StatusBadRequest, "Worker 健康检查未通过")
-			}
-		}
-		return nil
+		return endpointHealthSnapshot{Worker: version.Worker}, nil
 	case version.Target != "":
 		target, err := s.findTarget(ctx, state, version.Target)
 		if err != nil {
-			return err
+			return endpointHealthSnapshot{}, err
 		}
-		if target.URL != "" {
-			if err := s.checkTargetHealthy(ctx, target); err != nil {
-				return errorf(http.StatusBadRequest, "部署目标健康检查未通过：%v", err)
+		return endpointHealthSnapshot{Target: version.Target, TargetURL: target.URL}, nil
+	default:
+		return endpointHealthSnapshot{}, errorf(http.StatusBadRequest, "版本未绑定部署目标")
+	}
+}
+
+// preflightEndpointHealth validates the publish/rollback request against a
+// lock-free state snapshot and runs the health probe outside stateMu.
+func (s *Service) preflightEndpointHealth(ctx context.Context, name string, req EndpointRequest) (endpointHealthSnapshot, error) {
+	state, err := s.store.Load(ctx)
+	if err != nil {
+		return endpointHealthSnapshot{}, err
+	}
+	ep := state.Endpoints[name]
+	if ep == nil {
+		return endpointHealthSnapshot{}, errorf(http.StatusNotFound, "Endpoint 不存在")
+	}
+	if req.Revision != ep.Revision {
+		return endpointHealthSnapshot{}, errorf(http.StatusConflict, "配置已变化，请刷新")
+	}
+	version := req.Version
+	if req.Action == "rollback" {
+		version = ep.Previous
+	}
+	if version == "" {
+		return endpointHealthSnapshot{}, errorf(http.StatusBadRequest, "没有可发布的版本")
+	}
+	entry, ok := findVersion(ep, version)
+	if !ok {
+		return endpointHealthSnapshot{}, errorf(http.StatusBadRequest, "版本不存在")
+	}
+	snap, err := s.versionHealthSpec(ctx, state, entry)
+	if err != nil {
+		return endpointHealthSnapshot{}, err
+	}
+	switch {
+	case snap.Worker != "":
+		var worker v1beta1.Worker
+		if err := s.client.Get(ctx, client.ObjectKey{Name: snap.Worker, Namespace: s.namespace}, &worker); err != nil {
+			return snap, errorf(http.StatusBadRequest, "Worker 不存在")
+		}
+		if entry.WorkerKey == "" {
+			return snap, errorf(http.StatusBadRequest, "缺少 Worker API 调用密钥")
+		}
+		if s.WorkerEndpoint != nil {
+			if _, err := s.WorkerEndpoint(ctx, snap.Worker); err != nil {
+				return snap, errorf(http.StatusBadRequest, "Worker 健康检查未通过")
 			}
 		}
-		return nil
-	default:
-		return errorf(http.StatusBadRequest, "版本未绑定部署目标")
+	case entry.Target != "" && snap.TargetURL != "":
+		target, err := s.findTarget(ctx, state, snap.Target)
+		if err != nil {
+			return snap, err
+		}
+		if err := s.checkTargetHealthy(ctx, target); err != nil {
+			return snap, errorf(http.StatusBadRequest, "部署目标健康检查未通过：%v", err)
+		}
 	}
+	return snap, nil
 }
 
 // checkTargetHealthy probes a remote/managed target URL with a short bounded

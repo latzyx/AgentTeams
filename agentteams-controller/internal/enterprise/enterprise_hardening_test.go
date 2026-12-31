@@ -10,12 +10,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss/ossfake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestOSSStoreOptimisticConcurrency(t *testing.T) {
@@ -310,6 +312,10 @@ func TestMatrixProxyRejectsOffboardedSession(t *testing.T) {
 	if rec := callProxy(); rec.Code != http.StatusOK {
 		t.Fatalf("valid session proxy: %d %s", rec.Code, rec.Body.String())
 	}
+	derived, err := svc.IssueAPIToken(&authpkg.CallerIdentity{Role: authpkg.RoleAdmin, Username: "wecom-wecom-admin", HumanPermissionLevel: 1}, token)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Removing the Human CR (offboarding outside sync) revokes proxy access
 	// immediately even though the in-memory session still exists.
@@ -322,6 +328,13 @@ func TestMatrixProxyRejectsOffboardedSession(t *testing.T) {
 	}
 	if rec := callProxy(); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("offboarded session reached matrix proxy: %d %s", rec.Code, rec.Body.String())
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/enterprise/matrix/_matrix/client/v3/sync", nil)
+	req.Header.Set("Authorization", "Bearer "+derived.Token)
+	h.MatrixProxy(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("derived token reached matrix proxy after Human CR removal: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -349,5 +362,161 @@ func TestDecodeJSONRejectsTrailingData(t *testing.T) {
 	var status AutoscaleStatus
 	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil || !status.Policy.Enabled {
 		t.Fatalf("unexpected autoscale response: %s (%v)", rec.Body.String(), err)
+	}
+}
+
+func TestStaticAdminAPITokenDoesNotRequireHumanCR(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := testService(t)
+	caller := &authpkg.CallerIdentity{
+		Role:                 authpkg.RoleAdmin,
+		Username:             "admin",
+		MatrixUserID:         "@admin:test.local",
+		HumanPermissionLevel: 1,
+	}
+	sess, err := svc.IssueAPIToken(caller, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.HumanBound {
+		t.Fatal("static administrator token must not be marked Human-bound without a Human CR")
+	}
+	identity, err := svc.Authenticate(ctx, sess.Token)
+	if err != nil {
+		t.Fatalf("derived static admin token rejected: %v", err)
+	}
+	if identity.Role != authpkg.RoleAdmin || identity.HumanPermissionLevel != 1 {
+		t.Fatalf("unexpected admin identity: %+v", identity)
+	}
+	// Chained derivations keep working and remain non-Human-bound.
+	derived, err := svc.IssueAPIToken(caller, sess.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if derived.HumanBound {
+		t.Fatal("chained token must inherit non-Human-bound")
+	}
+	if _, err := svc.Authenticate(ctx, derived.Token); err != nil {
+		t.Fatalf("chained static admin token rejected: %v", err)
+	}
+	// The Matrix proxy accepts a valid static admin token as well.
+	h := NewHandler(svc)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/enterprise/matrix/_matrix/client/v3/sync", nil)
+	req.Header.Set("Authorization", "Bearer "+sess.Token)
+	h.MatrixProxy(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("static admin matrix proxy: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAdminHumanCRBindingStillEnforced(t *testing.T) {
+	ctx := context.Background()
+	human := &v1beta1.Human{
+		ObjectMeta: metav1.ObjectMeta{Name: "matrix-admin", Namespace: "default"},
+		Spec:       v1beta1.HumanSpec{PermissionLevel: 1},
+	}
+	svc, k8s := testService(t, human)
+	caller := &authpkg.CallerIdentity{
+		Role:                 authpkg.RoleAdmin,
+		Username:             "matrix-admin",
+		MatrixUserID:         "@matrix-admin:test.local",
+		HumanPermissionLevel: 1,
+	}
+	sess, err := svc.IssueAPIToken(caller, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sess.HumanBound {
+		t.Fatal("Matrix L1 administrator with a Human CR must stay Human-bound")
+	}
+	if _, err := svc.Authenticate(ctx, sess.Token); err != nil {
+		t.Fatalf("valid L1 admin token rejected: %v", err)
+	}
+	var stored v1beta1.Human
+	if err := k8s.Get(ctx, client.ObjectKey{Name: "matrix-admin", Namespace: "default"}, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8s.Delete(ctx, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Authenticate(ctx, sess.Token); err == nil {
+		t.Fatal("L1 admin token survived Human CR removal")
+	}
+	if _, err := svc.MatrixSession(ctx, sess.Token); err == nil {
+		t.Fatal("L1 admin matrix session survived Human CR removal")
+	}
+}
+
+func TestEndpointPublishHealthProbeDoesNotHoldStateLock(t *testing.T) {
+	ctx := context.Background()
+	resetEndpointSemaphoresForTest()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			startedOnce.Do(func() { close(started) })
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+	cfg := Config{
+		Enabled: true,
+		Targets: map[string]TargetConfig{
+			"hang-remote": {Kind: "remote", URL: upstream.URL},
+		},
+	}
+	k8s := fake.NewClientBuilder().WithScheme(testScheme(t)).Build()
+	svc := NewService(cfg, NewMemoryStore(), k8s, "default", "")
+	staged, err := svc.MutateEndpoint(ctx, "hang-ep", EndpointRequest{Action: "stage", Version: "v1", Target: "hang-remote"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishDone := make(chan error, 1)
+	go func() {
+		_, err := svc.MutateEndpoint(ctx, "hang-ep", EndpointRequest{Action: "publish", Version: "v1", Revision: staged["revision"].(string)})
+		publishDone <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("health probe did not start")
+	}
+	// While the probe hangs, an unrelated state mutation must not wait on it.
+	stateDone := make(chan error, 1)
+	go func() {
+		_, err := svc.PutAutoscale(ctx, AutoscalePolicy{Enabled: true, MinWorkers: 1, MaxWorkers: 2, TargetConcurrency: 2, ScaleIntervalSeconds: 30})
+		stateDone <- err
+	}()
+	select {
+	case err := <-stateDone:
+		if err != nil {
+			t.Fatalf("concurrent state mutation failed: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		unblock()
+		t.Fatal("state mutation blocked by endpoint health probe")
+	}
+	unblock()
+	select {
+	case err := <-publishDone:
+		if err != nil {
+			t.Fatalf("publish failed after healthy probe: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("publish did not finish after probe release")
+	}
+	state, err := svc.store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ep := state.Endpoints["hang-ep"]; ep == nil || ep.Active != "v1" || !ep.Enabled {
+		t.Fatalf("publish did not activate version: %+v", ep)
 	}
 }

@@ -9,9 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/enterprise"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss/ossfake"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -115,5 +117,63 @@ func TestEnterpriseRoutesWired(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("endpoint key reached admin route: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestEnterpriseMatrixProxyRejectsRemovedHuman verifies the mounted
+// /api/v1/enterprise/matrix/* route (not wrapped in mw.Authenticate) still
+// re-checks the session's Human CR on every request.
+func TestEnterpriseMatrixProxyRejectsRemovedHuman(t *testing.T) {
+	ctx := context.Background()
+	store := ossfake.NewMemory()
+	k8s := fake.NewClientBuilder().WithScheme(newServerTestScheme(t)).Build()
+	cfg := enterprise.Config{
+		Enabled:       true,
+		WeComEnabled:  true,
+		WeComMock:     true,
+		MatrixDomain:  "test.local",
+		DashboardBase: "/dashboard",
+	}
+	svc := enterprise.NewService(cfg, enterprise.NewMemoryStore(), k8s, "default", "")
+	auth := authpkg.NewCompositeAuthenticator(svc)
+	mw := authpkg.NewMiddleware(auth, nil, authpkg.NewAuthorizer(), k8s, "default")
+	mux := NewHTTPServer(":0", ServerDeps{Client: k8s, APIReader: k8s, Namespace: "default", OSS: store, AuthMw: mw, Enterprise: svc}).Mux
+
+	rules := []enterprise.Rule{{DepartmentID: 1, PermissionLevel: 1}}
+	plan, err := svc.Preview(ctx, &rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Sync(ctx, plan.Revision, &rules, false); err != nil {
+		t.Fatal(err)
+	}
+	ticket, err := svc.CompleteLogin(ctx, "mock:wecom-admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, _, err := svc.ExchangeTicket(ctx, ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := payload["token"].(string)
+	callProxy := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/enterprise/matrix/_matrix/client/v3/sync", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := callProxy(); rec.Code != http.StatusOK {
+		t.Fatalf("valid session via matrix route: %d %s", rec.Code, rec.Body.String())
+	}
+	var human v1beta1.Human
+	if err := k8s.Get(ctx, client.ObjectKey{Name: "wecom-wecom-admin", Namespace: "default"}, &human); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8s.Delete(ctx, &human); err != nil {
+		t.Fatal(err)
+	}
+	if rec := callProxy(); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("removed Human reached matrix route: %d %s", rec.Code, rec.Body.String())
 	}
 }

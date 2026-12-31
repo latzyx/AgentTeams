@@ -255,6 +255,12 @@ func (s *Service) sessionByToken(token string) *Session {
 
 // IssueAPIToken creates a short-lived token scoped to the caller's identity.
 func (s *Service) IssueAPIToken(caller *authpkg.CallerIdentity, rawToken string) (*Session, error) {
+	return s.IssueAPITokenContext(context.Background(), caller, rawToken)
+}
+
+// IssueAPITokenContext creates a short-lived token scoped to the caller's
+// identity, using ctx for the optional Human CR binding lookup.
+func (s *Service) IssueAPITokenContext(ctx context.Context, caller *authpkg.CallerIdentity, rawToken string) (*Session, error) {
 	if caller == nil {
 		return nil, errors.New("authentication required")
 	}
@@ -271,7 +277,7 @@ func (s *Service) IssueAPIToken(caller *authpkg.CallerIdentity, rawToken string)
 		// level; keep the derived token an administrator.
 		level = 1
 	}
-	humanBound := caller.Role == authpkg.RoleHuman || (caller.Role == authpkg.RoleAdmin && caller.HumanPermissionLevel == 1)
+	humanBound := false
 	if parent := s.sessionByToken(rawToken); parent != nil {
 		parentID = parent.ID
 		displayName = parent.DisplayName
@@ -280,6 +286,8 @@ func (s *Service) IssueAPIToken(caller *authpkg.CallerIdentity, rawToken string)
 		if parent.Expires.Before(expires) {
 			expires = parent.Expires
 		}
+	} else {
+		humanBound = s.callerHumanBound(ctx, caller)
 	}
 	if matrixUserID == "" {
 		matrixUserID = "@" + caller.Username + ":" + s.cfg.MatrixDomain
@@ -303,6 +311,23 @@ func (s *Service) IssueAPIToken(caller *authpkg.CallerIdentity, rawToken string)
 	s.cleanupLocked(now)
 	s.issueSessionLocked(session)
 	return session, nil
+}
+
+// callerHumanBound reports whether an identity obtained without an existing
+// enterprise session is backed by a Human CR. RoleHuman identities always
+// originate from a Human CR. An administrator identity may come either from a
+// Matrix L1 Human CR or from a static/service-account authenticator; only the
+// former must be re-checked against the Human CR on each request, otherwise
+// derived tokens for local/static administrators would fail immediately.
+func (s *Service) callerHumanBound(ctx context.Context, caller *authpkg.CallerIdentity) bool {
+	if caller.Role == authpkg.RoleHuman {
+		return true
+	}
+	if caller.Role != authpkg.RoleAdmin || caller.HumanPermissionLevel != 1 || s.client == nil || caller.Username == "" {
+		return false
+	}
+	var human humanLookup
+	return s.client.Get(ctx, client.ObjectKey{Name: caller.Username, Namespace: s.namespace}, &human) == nil
 }
 
 // ListSessions returns all active sessions.
