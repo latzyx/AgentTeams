@@ -942,7 +942,19 @@ func TestPutTaskMeta_StandaloneApprovalClose(t *testing.T) {
 // reads). A drift here means the server and the runtime disagree about which
 // task lifecycle moves are legal.
 func TestStatusTransitionTableParity(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "plugins", "agentteams-teamharness", "contracts", "task-transitions.json"))
+	// Prefer the compatibility symlink path; fall back to the canonical
+	// plugin directory when symlinks are checked out as plain text (Windows).
+	var raw []byte
+	var err error
+	for _, rel := range [][]string{
+		{"..", "..", "..", "plugins", "agentteams-teamharness", "contracts", "task-transitions.json"},
+		{"..", "..", "..", "plugins", "teamharness", "contracts", "task-transitions.json"},
+	} {
+		raw, err = os.ReadFile(filepath.Join(rel...))
+		if err == nil {
+			break
+		}
+	}
 	if err != nil {
 		t.Fatalf("read the transition contract: %v", err)
 	}

@@ -999,10 +999,10 @@ func (c *MinIOClient) Mirror(ctx context.Context, src, dst string, opts MirrorOp
 	}
 	// Apply storage prefix to paths that are not local (don't start with /).
 	// This makes Mirror consistent with PutObject/GetObject which auto-prefix keys.
-	if !strings.HasPrefix(src, "/") {
+	if !strings.HasPrefix(src, "/") && !filepath.IsAbs(src) {
 		src = c.fullPath(src)
 	}
-	if !strings.HasPrefix(dst, "/") {
+	if !strings.HasPrefix(dst, "/") && !filepath.IsAbs(dst) {
 		dst = c.fullPath(dst)
 	}
 	args := []string{"mirror", src, dst}

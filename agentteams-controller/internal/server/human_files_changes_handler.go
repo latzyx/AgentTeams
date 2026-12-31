@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/httputil"
@@ -98,6 +99,12 @@ var humanChangeIDRe = regexp.MustCompile(`^[0-9]{20}[0-9a-f]{6}$`)
 // humanChangesPrefix is the change-log prefix of one human's file area.
 func humanChangesPrefix(username string) string { return humanAreaPrefix(username) + ".changes/" }
 
+// lastHumanChangeNano enforces strictly increasing ids within the process
+// even when the platform clock has coarse resolution (for example Windows),
+// where sequential mutations can otherwise read the same UnixNano value and
+// fall back to ordering by the random tail.
+var lastHumanChangeNano atomic.Int64
+
 // newHumanChangeID builds a change-log sequence id: 20 zero-padded digits
 // of the current UnixNano clock plus 6 random hex digits.
 func newHumanChangeID() (string, error) {
@@ -105,7 +112,19 @@ func newHumanChangeID() (string, error) {
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%020d%s", time.Now().UTC().UnixNano(), hex.EncodeToString(buf)), nil
+	nano := time.Now().UTC().UnixNano()
+	for {
+		last := lastHumanChangeNano.Load()
+		next := nano
+		if next <= last {
+			next = last + 1
+		}
+		if lastHumanChangeNano.CompareAndSwap(last, next) {
+			nano = next
+			break
+		}
+	}
+	return fmt.Sprintf("%020d%s", nano, hex.EncodeToString(buf)), nil
 }
 
 // changeIDFromObjectName extracts the change id from a listed object name

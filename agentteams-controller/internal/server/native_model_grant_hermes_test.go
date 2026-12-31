@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,11 @@ import (
 type nativeGrantFileExec struct{ home string }
 
 func (e nativeGrantFileExec) Exec(ctx context.Context, _ string, command []string, _ time.Duration) (string, string, int, error) {
+	if runtime.GOOS == "windows" && len(command) > 0 && command[0] == "/bin/sh" {
+		if sh, err := exec.LookPath("sh"); err == nil {
+			command = append([]string{sh}, command[1:]...)
+		}
+	}
 	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
 	cmd.Env = append(os.Environ(), "HERMES_HOME="+e.home)
 	var out, stderr bytes.Buffer
@@ -40,6 +46,11 @@ func (e nativeGrantFileExec) WriteFile(_ context.Context, _, path, body string) 
 }
 
 func TestNativeModelGrantHermesRealFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		if _, err := exec.LookPath("sh"); err != nil {
+			t.Skip("POSIX shell is not available on Windows")
+		}
+	}
 	for _, action := range []string{"write", "rollback"} {
 		for _, tc := range []struct {
 			name, user, body, target string
@@ -108,6 +119,11 @@ func TestNativeModelGrantHermesRealFiles(t *testing.T) {
 // The Hermes bridge projects a gateway provider as "custom". Exercise the
 // production PUT and rollback paths with the controller's pre-bridge config.
 func TestNativeModelGrantHermesBridgeBinding(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		if _, err := exec.LookPath("sh"); err != nil {
+			t.Skip("POSIX shell is not available on Windows")
+		}
+	}
 	for _, action := range []string{"write", "rollback"} {
 		for _, tc := range []struct {
 			name, user, apiKey, desiredProvider, desiredEndpoint                            string

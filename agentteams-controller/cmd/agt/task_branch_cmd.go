@@ -56,7 +56,12 @@ func observeBranch(ctx context.Context, shared, id string, s *taskbranch.Snapsho
 		return strings.TrimSuffix(out.String(), "\n"), nil
 	}
 	top, e := git("rev-parse", "--show-toplevel")
-	if e != nil || top != dir {
+	if e != nil {
+		return errors.New("expected checkout root in task workspace")
+	}
+	topInfo, topErr := os.Stat(top)
+	dirInfo, dirErr := os.Stat(dir)
+	if topErr != nil || dirErr != nil || !os.SameFile(topInfo, dirInfo) {
 		return errors.New("expected checkout root in task workspace")
 	}
 	s.Branch, e = git("symbolic-ref", "--short", "HEAD")

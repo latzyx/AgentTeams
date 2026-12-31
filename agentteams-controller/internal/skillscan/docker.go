@@ -13,7 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"path/filepath"
+	"path"
 	"strings"
 	"time"
 
@@ -164,14 +164,14 @@ func (b *dockerBackend) ensureScratchDir(ctx context.Context, container string) 
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	if err := tw.WriteHeader(&tar.Header{
-		Name:     filepath.Base(tmpRoot),
+		Name:     path.Base(tmpRoot),
 		Typeflag: tar.TypeDir,
 		Mode:     0o755,
 	}); err != nil {
 		return err
 	}
 	_ = tw.Close()
-	return b.uploadArchive(ctx, container, filepath.Dir(tmpRoot), buf.Bytes())
+	return b.uploadArchive(ctx, container, path.Dir(tmpRoot), buf.Bytes())
 }
 
 // uploadArchive PUTs a tar into the container (Docker archive API). path is

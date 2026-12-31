@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 
 	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
@@ -80,7 +82,7 @@ type FileCredentialStore struct {
 
 func (s *FileCredentialStore) Load(_ context.Context, workerName string) (*WorkerCredentials, error) {
 	path := filepath.Join(s.Dir, workerName+".env")
-	f, err := os.Open(path)
+	f, err := openCredentialFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -137,7 +139,39 @@ func (s *FileCredentialStore) Save(_ context.Context, workerName string, creds *
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	return replaceCredentialFile(f.Name(), path)
+}
+
+// replaceCredentialFile atomically replaces path with tmp. On Windows a
+// concurrent reader holding path open can make Rename fail with access
+// denied; retry briefly until the reader releases it. Unix rename is
+// already atomic and never needs the retry.
+func replaceCredentialFile(tmp, path string) error {
+	err := os.Rename(tmp, path)
+	if err == nil || runtime.GOOS != "windows" {
+		return err
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for err != nil && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+		err = os.Rename(tmp, path)
+	}
+	return err
+}
+
+// openCredentialFile retries transient Windows sharing/access errors while a
+// concurrent Save is swapping the file into place.
+func openCredentialFile(path string) (*os.File, error) {
+	f, err := os.Open(path)
+	if err == nil || runtime.GOOS != "windows" || os.IsNotExist(err) {
+		return f, err
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for err != nil && !os.IsNotExist(err) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+		f, err = os.Open(path)
+	}
+	return f, err
 }
 
 func (s *FileCredentialStore) Delete(_ context.Context, workerName string) error {

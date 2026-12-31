@@ -403,7 +403,7 @@ func (m *Memory) Mirror(_ context.Context, src, dst string, opts oss.MirrorOptio
 	dst = strings.TrimSuffix(dst, "/")
 
 	srcObjects := make(map[string][]byte)
-	if strings.HasPrefix(src, "/") {
+	if strings.HasPrefix(src, "/") || filepath.IsAbs(src) {
 		// Local directory source.
 		if err := filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() {

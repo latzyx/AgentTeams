@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -169,6 +170,9 @@ func TestTaskSubmitPreflightsAllOutputsBeforePublishing(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := os.Symlink(outside, filepath.Join(outputs, second)); err != nil {
+					if runtime.GOOS == "windows" {
+						t.Skipf("symlink creation requires privileges on Windows: %v", err)
+					}
 					t.Fatal(err)
 				}
 			}

@@ -132,6 +132,7 @@ func TestMinIOClient_PutObjectStreamsToS3(t *testing.T) {
 }
 
 func TestMinIOClient_MirrorPassesOverwriteAndRemove(t *testing.T) {
+	requirePOSIXShellScript(t)
 	dir := t.TempDir()
 	argsPath := filepath.Join(dir, "args")
 	mcPath := filepath.Join(dir, "mc")
@@ -384,6 +385,7 @@ func TestMinIOAdminClient_BuildManagerPolicy(t *testing.T) {
 }
 
 func TestMinIOAdminClient_EnsurePolicyOverwritesWithoutAccessGap(t *testing.T) {
+	requirePOSIXShellScript(t)
 	dir := t.TempDir()
 	argsPath := filepath.Join(dir, "args")
 	mcPath := filepath.Join(dir, "mc")

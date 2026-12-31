@@ -118,6 +118,7 @@ exit 2
 // fake mc. Returns the client, the call-log path, and a cleanup func.
 func newFakeMCClient(t *testing.T, engine string) (*MinIOAdminClient, string) {
 	t.Helper()
+	requirePOSIXShellScript(t)
 	dir := t.TempDir()
 	fake := filepath.Join(dir, "mc-fake")
 	if err := os.WriteFile(fake, []byte(fakeMCScript), 0o755); err != nil {

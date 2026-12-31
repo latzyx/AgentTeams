@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -515,7 +516,7 @@ func (m *ConfigManager) resolveConfigPath(ctx context.Context, worker string) (s
 	if root == "" {
 		return "", fmt.Errorf("worker %s: HERMES_HOME and HOME are both unset", worker)
 	}
-	return filepath.Join(root, "config.yaml"), nil
+	return path.Join(filepath.ToSlash(root), "config.yaml"), nil
 }
 
 func (m *ConfigManager) shellPrintf(ctx context.Context, worker, script string) (string, error) {

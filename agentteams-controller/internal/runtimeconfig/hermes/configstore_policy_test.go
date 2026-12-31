@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -18,6 +19,11 @@ import (
 type policyFileExec struct{ home string }
 
 func (e policyFileExec) Exec(ctx context.Context, _ string, command []string, _ time.Duration) (string, string, int, error) {
+	if runtime.GOOS == "windows" && len(command) > 0 && command[0] == "/bin/sh" {
+		if sh, err := exec.LookPath("sh"); err == nil {
+			command = append([]string{sh}, command[1:]...)
+		}
+	}
 	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
 	cmd.Env = append(os.Environ(), "HERMES_HOME="+e.home)
 	var out, errout bytes.Buffer
@@ -33,7 +39,17 @@ func (e policyFileExec) WriteFile(_ context.Context, _, path, body string) error
 	return os.WriteFile(path, []byte(body), 0600)
 }
 
+func requireHermesLocalShell(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if _, err := exec.LookPath("sh"); err != nil {
+			t.Skip("POSIX shell is not available on Windows")
+		}
+	}
+}
+
 func TestConfigPolicyCoversWriteAndRollback(t *testing.T) {
+	requireHermesLocalShell(t)
 	ctx := context.Background()
 	home := t.TempDir()
 	path := filepath.Join(home, "config.yaml")
@@ -96,6 +112,7 @@ func TestConfigPolicyCoversWriteAndRollback(t *testing.T) {
 }
 
 func TestConfigRollbackPolicyCanAuthorizeRecoveryOfInvalidCurrentFile(t *testing.T) {
+	requireHermesLocalShell(t)
 	ctx := context.Background()
 	home := t.TempDir()
 	path := filepath.Join(home, "config.yaml")

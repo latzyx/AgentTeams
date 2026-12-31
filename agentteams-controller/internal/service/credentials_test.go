@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -72,7 +73,7 @@ func TestFileCredentialStoreSavePrivateFileAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		t.Fatalf("credential permissions = %o, want 600", info.Mode().Perm())
 	}
 	if err := os.Mkdir(filepath.Join(store.Dir, "blocked.env"), 0700); err != nil {

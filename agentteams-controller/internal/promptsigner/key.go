@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 )
 
@@ -45,7 +46,7 @@ func LoadOrCreateKey(dir string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+	if !info.Mode().IsRegular() || !privateKeyPermissions(info) {
 		return "", "", fmt.Errorf("prompt origin key requires a private regular file")
 	}
 	encoded, err := os.ReadFile(name)
@@ -57,6 +58,13 @@ func LoadOrCreateKey(dir string) (string, string, error) {
 		return "", "", err
 	}
 	return string(encoded), base64.RawURLEncoding.EncodeToString(private.Public().(ed25519.PublicKey)), nil
+}
+
+func privateKeyPermissions(info os.FileInfo) bool {
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return info.Mode().Perm()&0077 == 0
 }
 
 func DecodePrivateKey(encoded []byte) (ed25519.PrivateKey, error) {

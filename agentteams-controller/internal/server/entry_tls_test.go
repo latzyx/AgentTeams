@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
@@ -58,7 +59,7 @@ func testEntryTLSRotation(t *testing.T, host string) {
 		t.Fatal(err)
 	}
 	st, _ := os.Stat(path)
-	if st.Mode().Perm() != 0600 {
+	if runtime.GOOS != "windows" && st.Mode().Perm() != 0600 {
 		t.Fatal("unprotected key file")
 	}
 	var upload entryConfig
@@ -151,7 +152,7 @@ func TestEntryTLSLocalRoot(t *testing.T) {
 		t.Fatal("incorrect IP rotation")
 	}
 	rootPath := filepath.Join(filepath.Dir(path), "ca.json")
-	if st, err := os.Stat(rootPath); err != nil || st.Mode().Perm() != 0600 {
+	if st, err := os.Stat(rootPath); err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0600) {
 		t.Fatal("unprotected CA")
 	}
 	if err := os.Remove(rootPath); err != nil {
