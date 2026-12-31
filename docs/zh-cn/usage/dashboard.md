@@ -2,6 +2,8 @@
 
 [English](../../usage/dashboard.md) | 中文
 
+部署配套的 Dashboard 与 Controller 分支并启用[企业微信接入与 Agent 发布](enterprise.md)后，登录页会提供企业微信入口。管理员可在「成员与团队 → 组织架构」管理部门，在「资产中心 → 版本与发布」发布 Agent。
+
 本指南面向 Dashboard v1.4.1 与 Core v1.2.7。Dashboard 独立编号；新部署参见[快速入门](../quickstart.md)，连接已有集群参见 [Dashboard 独立部署指南](https://github.com/agentteams-group/agentteams-dashboard/blob/main/README.zh-CN.md)。
 
 ## 首次登录与模型配置

@@ -501,14 +501,22 @@ func (s *Service) requireK8sClient() error {
 func (s *Service) checkTargetHealthy(ctx context.Context, target TargetConfig) error {
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, target.URL, nil)
+	url := target.HealthURL
+	if url == "" {
+		url = target.URL
+	}
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
 	if target.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+target.Token)
 	}
-	resp, err := s.httpClient.Do(req)
+	client := target.client
+	if client == nil {
+		client = s.httpClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -695,7 +703,7 @@ func (s *Service) ChatCompletions(ctx context.Context, name string, body []byte,
 			}
 			return mockChatResponse(name, version.Version, body), http.StatusOK, nil
 		}
-		return s.forwardChat(ctx, target.URL, target.Token, body)
+		return s.forwardChat(ctx, target, body)
 	default:
 		return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "版本未绑定部署目标")
 	}
@@ -768,16 +776,20 @@ func (s *Service) invokeWorker(ctx context.Context, worker, keyRef string, body 
 	return invoker.Invoke(ctx, worker, keyRef, body)
 }
 
-func (s *Service) forwardChat(ctx context.Context, url, token string, body []byte) ([]byte, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+func (s *Service) forwardChat(ctx context.Context, target TargetConfig, body []byte) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.URL, bytes.NewReader(body))
 	if err != nil {
 		return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "目标地址无效")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if target.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+target.Token)
 	}
-	resp, err := s.httpClient.Do(req)
+	client := target.client
+	if client == nil {
+		client = s.httpClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "目标服务调用失败：%v", err)
 	}

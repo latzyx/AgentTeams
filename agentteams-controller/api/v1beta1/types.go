@@ -847,6 +847,14 @@ type IdentitySourceSpec struct {
 	Subject string `json:"subject"`
 }
 
+// HumanSuspended is set by authoritative directories when an employee leaves.
+// Keep the Human and its files so a suspension never deletes user data.
+const HumanSuspended = "agentteams.io/human-suspended"
+
+func (h *Human) Suspended() bool {
+	return h.Annotations[HumanSuspended] == "true"
+}
+
 type HumanStatus struct {
 	Phase                       string   `json:"phase,omitempty"` // Pending/Active/Failed/Degraded
 	MatrixUserID                string   `json:"matrixUserID,omitempty"`

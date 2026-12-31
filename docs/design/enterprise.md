@@ -44,7 +44,8 @@ JSON value; trailing data after the first object is rejected with 400.
 | `AGENTTEAMS_WECOM_SYNC_INTERVAL_SECONDS` | `0` | Advisory auto-sync cadence exposed in `/resources` (`0` = manual). |
 | `AGENTTEAMS_ENTERPRISE_DASHBOARD_URL` | `/dashboard` | Dashboard base path for login redirects. |
 | `AGENTTEAMS_MATRIX_DOMAIN`, `AGENTTEAMS_MATRIX_URL` | deployment defaults | Matrix domain and homeserver URL used by login/proxy. |
-| `AGENTTEAMS_ENTERPRISE_TARGETS` | `{}` | JSON map `name -> {kind:"remote"|"managed", url, token, image, vpc}`. |
+| `AGENTTEAMS_ENTERPRISE_TARGETS` | `{}` | JSON map `name -> {kind:"remote"|"managed", url, token, image, vpc, model, healthUrl}`. |
+| `AGENTTEAMS_ENTERPRISE_MANAGED_AGENTS` | — | Helm-generated managed Agent inventory (`alias -> {service,image,model}`); per-alias `AGENTTEAMS_MANAGED_<ALIAS>_TOKEN` and `_CA` provide its bearer token and private trust root. |
 | `AGENTTEAMS_ENTERPRISE_MCP_ENABLED` | `false` | Mount/allow experimental MCP policy routes. |
 | `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED` | `false` | Mount/allow experimental cloud/VPC/remote-agent/image routes. |
 | `AGENTTEAMS_ENTERPRISE_AUTOSCALE_ENABLED` | `false` | Mount/allow experimental autoscale routes. |

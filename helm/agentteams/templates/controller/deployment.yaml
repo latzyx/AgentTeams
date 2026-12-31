@@ -1,4 +1,5 @@
 {{- $comp := dict "root" . "component" "controller" }}
+{{- $enterprise := .Values.controller.enterprise | default dict }}
 {{- $tag := include "agentteams.imageTag" (dict "tag" .Values.controller.image.tag "global" .Values.global "root" $) }}
 apiVersion: apps/v1
 kind: Deployment
@@ -38,10 +39,6 @@ spec:
           envFrom:
             - secretRef:
                 name: {{ include "agentteams.secretName" . }}
-            {{- with .Values.controller.enterprise.wecom.existingSecret }}
-            - secretRef:
-                name: {{ . | quote }}
-            {{- end }}
           env:
             - name: AGENTTEAMS_KUBE_MODE
               value: "incluster"
@@ -84,8 +81,9 @@ spec:
             {{- end }}
             {{- end }}
             {{- with .Values.controller.enterprise }}
+            {{- if .enabled }}
             - name: AGENTTEAMS_ENTERPRISE_ENABLED
-              value: {{ .enabled | default false | quote }}
+              value: "true"
             - name: AGENTTEAMS_ENTERPRISE_MOCK
               value: {{ .mock | default false | quote }}
             - name: AGENTTEAMS_ENTERPRISE_MCP_ENABLED
@@ -103,9 +101,38 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- end }}
+            {{- if .targetsSecret }}
+            - name: AGENTTEAMS_ENTERPRISE_TARGETS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .targetsSecret | quote }}
+                  key: targets.json
+            {{- else }}
             {{- with .targets }}
             - name: AGENTTEAMS_ENTERPRISE_TARGETS
               value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .managedAgents }}
+            {{- $inventory := dict }}
+            {{- range $alias, $agent := .managedAgents }}
+            {{- $name := include "agentteams.managedAgent.name" (dict "root" $ "alias" $alias) }}
+            {{- $service := printf "%s.%s.svc" $name (include "agentteams.namespace" $) }}
+            {{- $_ := set $inventory $alias (dict "service" $service "image" $agent.image "model" $agent.model) }}
+            {{- $prefix := printf "AGENTTEAMS_MANAGED_%s" ($alias | upper | replace "-" "_") }}
+            - name: {{ $prefix }}_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $agent.tokenSecret | quote }}
+                  key: token
+            - name: {{ $prefix }}_CA
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $agent.tlsSecret | quote }}
+                  key: ca.crt
+            {{- end }}
+            - name: AGENTTEAMS_ENTERPRISE_MANAGED_AGENTS
+              value: {{ $inventory | mustToJson | quote }}
             {{- end }}
             {{- with .wecom }}
             - name: AGENTTEAMS_WECOM_MOCK
@@ -114,6 +141,16 @@ spec:
             - name: AGENTTEAMS_WECOM_ENABLED
               value: {{ .enabled | quote }}
             {{- end }}
+            {{- if .existingSecret }}
+            {{- $wseSecret := .existingSecret }}
+            {{- range $env, $key := dict "CORP_ID" "corpID" "AGENT_ID" "agentID" "SECRET" "appSecret" }}
+            - name: AGENTTEAMS_WECOM_{{ $env }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $wseSecret | quote }}
+                  key: {{ $key }}
+            {{- end }}
+            {{- else }}
             {{- with .corpId }}
             - name: AGENTTEAMS_WECOM_CORP_ID
               value: {{ . | quote }}
@@ -125,6 +162,7 @@ spec:
             {{- with .secret }}
             - name: AGENTTEAMS_WECOM_SECRET
               value: {{ . | quote }}
+            {{- end }}
             {{- end }}
             {{- with .apiBase }}
             - name: AGENTTEAMS_WECOM_API_BASE
@@ -145,6 +183,7 @@ spec:
             {{- if .syncIntervalSeconds }}
             - name: AGENTTEAMS_WECOM_SYNC_INTERVAL_SECONDS
               value: {{ .syncIntervalSeconds | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- end }}

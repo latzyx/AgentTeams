@@ -1,5 +1,7 @@
 # Unified Dashboard on Kubernetes
 
+For optional WeCom login, versioned Agent endpoints and managed images, see the [enterprise deployment guide](../../docs/zh-cn/usage/enterprise.md). Use the matching Controller and Dashboard images.
+
 Model preflight is off by default. Set preflight.llm.enabled=true and supply credentials.llmApiKey to require it. Without a model, configure one in Dashboard before starting a conversation.
 
 For a release with a matching Dashboard build, set the image version once.

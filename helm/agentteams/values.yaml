@@ -281,12 +281,29 @@ controller:
     autoscaleEnabled: false
     # JSON map name -> {kind:"remote"|"managed", url, token, image, vpc}.
     targets: ""
+    # Optional Secret with the targets.json key (overrides inline targets).
+    targetsSecret: ""
+    # Optional HTTPS chat containers, one immutable alias per release target.
+    # See docs/zh-cn/usage/enterprise.md for the container contract.
+    managedAgents: {}
+    #   support-v1:
+    #     image: registry.example.org/support@sha256:<64 lowercase hex digits>
+    #     model: support
+    #     tokenSecret: support-auth      # key: token
+    #     tlsSecret: support-tls         # keys: tls.crt, tls.key, ca.crt
+    #     configSecret: support-env      # optional application env only
+    #     autoscaling:
+    #       enabled: true
+    #       minReplicas: 1
+    #       maxReplicas: 4
+    #       targetCPU: 70
     # Dashboard base used for SSO redirects; defaults to the unified Dashboard URL.
     dashboardURL: ""
     wecom:
       mock: false
       enabled: ""            # "true"/"false" to force enable/disable when credentials exist
-      # Optional Secret containing AGENTTEAMS_WECOM_CORP_ID / _AGENT_ID / _SECRET.
+      # Optional Secret whose keys corpID, agentID and appSecret are mapped to
+      # AGENTTEAMS_WECOM_CORP_ID / _AGENT_ID / _SECRET in the Controller only.
       existingSecret: ""
       corpId: ""
       agentId: ""

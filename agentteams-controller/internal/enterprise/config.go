@@ -3,6 +3,7 @@ package enterprise
 import (
 	"encoding/json"
 	"log"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -12,11 +13,17 @@ import (
 // configuration. Remote targets keep their original runtime environment;
 // managed targets run a hosted custom image.
 type TargetConfig struct {
-	Kind  string `json:"kind"` // "remote" | "managed"
-	URL   string `json:"url,omitempty"`
-	Token string `json:"token,omitempty"`
-	Image string `json:"image,omitempty"`
-	VPC   string `json:"vpc,omitempty"`
+	Kind      string `json:"kind"` // "remote" | "managed"
+	URL       string `json:"url,omitempty"`
+	Token     string `json:"token,omitempty"`
+	Image     string `json:"image,omitempty"`
+	VPC       string `json:"vpc,omitempty"`
+	Model     string `json:"model,omitempty"`
+	HealthURL string `json:"healthUrl,omitempty"`
+
+	// client is an optional per-target HTTP client carrying a private CA
+	// trust root (managed Agents). It is never serialized.
+	client *http.Client
 }
 
 // Config holds the enterprise-subscription settings. All external dependencies
@@ -104,7 +111,7 @@ func LoadConfig() Config {
 	if raw := strings.TrimSpace(os.Getenv("AGENTTEAMS_ENTERPRISE_TARGETS")); raw != "" {
 		_ = json.Unmarshal([]byte(raw), &targets)
 	}
-	return Config{
+	return cfgWithManagedAgents(Config{
 		Enabled:          envBool("AGENTTEAMS_ENTERPRISE_ENABLED"),
 		MockMode:         mockMode,
 		WeComEnabled:     wecom,
@@ -124,7 +131,16 @@ func LoadConfig() Config {
 		MCPEnabled:       envBool("AGENTTEAMS_ENTERPRISE_MCP_ENABLED"),
 		CloudEnabled:     envBool("AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED"),
 		AutoscaleEnabled: envBool("AGENTTEAMS_ENTERPRISE_AUTOSCALE_ENABLED"),
+	})
+}
+
+func cfgWithManagedAgents(cfg Config) Config {
+	if raw := strings.TrimSpace(os.Getenv("AGENTTEAMS_ENTERPRISE_MANAGED_AGENTS")); raw != "" {
+		if err := cfg.addManagedAgents(raw); err != nil {
+			log.Printf("[enterprise] AGENTTEAMS_ENTERPRISE_MANAGED_AGENTS ignored: %v", err)
+		}
 	}
+	return cfg
 }
 
 func envBool(key string) bool {

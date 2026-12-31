@@ -21,7 +21,7 @@ func humanWorkerGrants(ctx context.Context, reader client.Reader, namespace stri
 	}
 	grants := make(map[string][]string)
 	for _, human := range humans.Items {
-		if !human.DeletionTimestamp.IsZero() || human.Status.MatrixUserID == "" {
+		if !human.DeletionTimestamp.IsZero() || human.Suspended() || human.Status.MatrixUserID == "" {
 			continue
 		}
 		for _, worker := range human.Spec.AccessibleWorkers {

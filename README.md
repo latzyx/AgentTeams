@@ -442,6 +442,8 @@ Worker Alice    Worker Bob              Worker Charlie
 
 Start with the [Dashboard Guide](docs/usage/dashboard.md) for the v1.4.1 workspace, model setup, teams, files, and Tracing.
 
+The [enterprise Dashboard guide (Chinese)](docs/zh-cn/usage/enterprise.md) covers WeCom sign-in, directory sync, primary department permissions, MCP tool grants and versioned Agent endpoints. Deploy the matching Dashboard and Controller branches to enable these features.
+
 Browse the [documentation directory](docs/), or start with the overview and quickstart:
 
 | | |

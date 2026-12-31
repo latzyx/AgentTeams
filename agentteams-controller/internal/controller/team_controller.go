@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -151,6 +152,21 @@ func (r *TeamReconciler) appendAccessibleTeamHumans(ctx context.Context, t *v1be
 		return
 	}
 
+	// A suspended employee can still be named explicitly in a Team. Keep
+	// the source CR unchanged but exclude them from invites and policies.
+	suspended := map[string]bool{}
+	for i := range humans.Items {
+		h := &humans.Items[i]
+		if h.Suspended() {
+			suspended[h.Name] = true
+			if h.Status.MatrixUserID != "" {
+				suspended[h.Status.MatrixUserID] = true
+			}
+		}
+	}
+	t.Spec.HumanMembers = slices.DeleteFunc(t.Spec.HumanMembers, func(m v1beta1.TeamMemberSpec) bool {
+		return suspended[m.Name] || suspended[m.MatrixUserID]
+	})
 	seen := make(map[string]struct{}, len(t.Spec.HumanMembers))
 	for _, member := range t.Spec.HumanMembers {
 		if member.Name != "" {
@@ -162,7 +178,7 @@ func (r *TeamReconciler) appendAccessibleTeamHumans(ctx context.Context, t *v1be
 	}
 	for i := range humans.Items {
 		human := &humans.Items[i]
-		if !containsString(human.Spec.AccessibleTeams, t.Name) {
+		if human.Suspended() || !containsString(human.Spec.AccessibleTeams, t.Name) {
 			continue
 		}
 		if _, ok := seen[human.Name]; ok {
@@ -212,6 +228,10 @@ func (r *TeamReconciler) syncTeamRoomHumanStatuses(ctx context.Context, namespac
 	logger := log.FromContext(ctx)
 	for i := range humans.Items {
 		human := &humans.Items[i]
+		// HumanReconciler keeps the room until revocation succeeds.
+		if human.Suspended() {
+			continue
+		}
 		_, desiredByName := desiredNames[human.Name]
 		_, desiredByMatrixID := desiredMatrixIDs[human.Status.MatrixUserID]
 		desired := desiredByName || desiredByMatrixID || containsString(human.Spec.AccessibleTeams, teamName)
@@ -1484,9 +1504,9 @@ func (r *TeamReconciler) humanToTeamRequests(ctx context.Context, obj client.Obj
 		// A revoke must also enqueue the old team: updates are mapped for
 		// both old and new Human objects by the controller-runtime handler.
 		if !directWorker && !containsString(human.Spec.AccessibleTeams, t.Name) {
-			explicit := false
+			explicit := t.Spec.Admin != nil && t.Spec.Admin.Name == human.Name
 			for _, hm := range t.Spec.HumanMembers {
-				if hm.Name == human.Name {
+				if hm.Name == human.Name || (hm.MatrixUserID != "" && hm.MatrixUserID == human.Status.MatrixUserID) {
 					explicit = true
 					break
 				}

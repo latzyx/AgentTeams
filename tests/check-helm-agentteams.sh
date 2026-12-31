@@ -23,6 +23,58 @@ helm template agentteams "${CHART}" "${COMMON_ARGS[@]}" > "${render}"
 grep -q 'name: agentteams-controller' "${render}"
 grep -q 'app.kubernetes.io/name: agentteams' "${render}"
 
+# Old releases may have no enterprise map when upgrading with --reuse-values.
+helm template agentteams "${CHART}" "${COMMON_ARGS[@]}" --is-upgrade --set controller.enterprise=null > "${upg_render}"
+if awk '/^---/{show=0} /^# Source: agentteams\/templates\/controller\/deployment.yaml$/{show=1} show' "${render}" \
+    | grep -Eq 'AGENTTEAMS_(ENTERPRISE|WECOM)_'; then
+    echo "Enterprise settings must be opt-in" >&2
+    exit 1
+fi
+if awk '/^---/{show=0} /^# Source: agentteams\/templates\/controller\/deployment.yaml$/{show=1} show' "${upg_render}" \
+    | grep -Eq 'AGENTTEAMS_(ENTERPRISE|WECOM)_'; then
+    echo "Enterprise settings must be opt-in on upgrade" >&2
+    exit 1
+fi
+ENTERPRISE_ARGS=(--set controller.enterprise.enabled=true --set controller.enterprise.wecom.enabled=true)
+if helm template agentteams "${CHART}" "${COMMON_ARGS[@]}" "${ENTERPRISE_ARGS[@]}" > /dev/null 2> "${drift_err}"; then exit 1; fi
+grep -qF 'controller.enterprise.wecom.existingSecret or inline credentials are required' "${drift_err}"
+ENTERPRISE_ARGS+=(--set controller.enterprise.wecom.existingSecret=enterprise-login --set controller.enterprise.targetsSecret=enterprise-targets)
+for invalid in matrix.appservice.enabled=false; do
+    if helm template agentteams "${CHART}" "${COMMON_ARGS[@]}" "${ENTERPRISE_ARGS[@]}" --set "${invalid}" >/dev/null 2>"${drift_err}"; then exit 1; fi
+    grep -qF 'matrix.appservice.enabled' "${drift_err}"
+done
+helm template agentteams "${CHART}" "${COMMON_ARGS[@]}" "${ENTERPRISE_ARGS[@]}" > "${upg_render}"
+test "$(grep -c 'name: "enterprise-login"' "${upg_render}")" = 3
+test "$(grep -c 'name: "enterprise-targets"' "${upg_render}")" = 1
+controller_env="$(awk '/^---/{show=0} /^# Source: agentteams\/templates\/controller\/deployment.yaml$/{show=1} show' "${upg_render}")"
+for key in corpID agentID appSecret targets.json; do
+    grep -qF "key: $key" <<< "$controller_env"
+done
+echo "PASS: enterprise access uses Controller-only Secret references"
+
+agent=controller.enterprise.managedAgents.support-v1
+managed_args=(
+    --set "$agent.image=registry.example.org/support@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    --set "$agent.model=support,$agent.tokenSecret=agent-auth,$agent.tlsSecret=agent-tls"
+    --set "$agent.autoscaling.enabled=true,$agent.autoscaling.minReplicas=1,$agent.autoscaling.maxReplicas=4,$agent.autoscaling.targetCPU=70"
+)
+helm template agentteams "${CHART}" "${COMMON_ARGS[@]}" "${ENTERPRISE_ARGS[@]}" "${managed_args[@]}" --namespace apps > "${upg_render}"
+grep -qF 'agentteams-agent-support-v1.apps.svc' "${upg_render}"
+grep -qF 'name: AGENTTEAMS_MANAGED_SUPPORT_V1_CA' "${upg_render}"
+grep -qF 'name: AGENTTEAMS_MANAGED_SUPPORT_V1_TOKEN' "${upg_render}"
+managed_render="$(awk '/^---/{show=0} /^# Source: agentteams\/templates\/enterprise\/managed-agents.yaml$/{show=1} show' "${upg_render}")"
+for item in 'kind: Deployment' 'type: ClusterIP' 'kind: NetworkPolicy' 'kind: HorizontalPodAutoscaler' 'averageUtilization: 70' 'automountServiceAccountToken: false'; do
+    grep -qF "$item" <<< "$managed_render"
+done
+if grep -Eq 'WECOM|enterprise-login|enterprise-targets|^  replicas:' <<< "$managed_render"; then exit 1; fi
+for invalid in 'image=registry.example.org/support:latest' 'configSecret=enterprise-login' 'autoscaling.minReplicas=5' 'autoscaling.targetCPU=0' 'replicas=1'; do
+    if helm template agentteams "${CHART}" "${COMMON_ARGS[@]}" "${ENTERPRISE_ARGS[@]}" "${managed_args[@]}" --set "$agent.$invalid" >/dev/null 2>"${drift_err}"; then
+        echo "Unexpected managed Agent setting accepted: $invalid" >&2
+        exit 1
+    fi
+done
+echo "PASS: managed Agent images, Secret isolation and CPU autoscaling"
+
 if grep -q 'pod-template.yaml:' "${render}"; then
     echo "Unexpected default agent Pod template" >&2
     exit 1

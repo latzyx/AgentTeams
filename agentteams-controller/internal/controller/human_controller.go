@@ -129,6 +129,15 @@ func (r *HumanReconciler) reconcileHumanNormal(ctx context.Context, s *humanScop
 		return reconcile.Result{RequeueAfter: reconcileInterval}, nil
 	}
 	systemAdmin := r.isSystemAdmin(s.human)
+	if s.human.Suspended() && !systemAdmin {
+		// Never provision a new account or a personal room while suspended.
+		// Reuse the normal revocation path, including retries on failed kicks.
+		if err := r.reconcileHumanManagerRooms(ctx, s); err != nil {
+			return reconcile.Result{RequeueAfter: reconcileRetryDelay}, err
+		}
+		r.reconcileHumanRooms(ctx, s)
+		return reconcile.Result{RequeueAfter: reconcileInterval}, nil
+	}
 	if systemAdmin {
 		s.human.Status.MatrixUserID = s.identity.MatrixUserID
 		s.human.Status.InitialPassword = ""
