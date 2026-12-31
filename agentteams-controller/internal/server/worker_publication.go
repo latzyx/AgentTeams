@@ -184,10 +184,16 @@ func (p *workerPublisher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		state = result
+		if p.deps.Enterprise != nil && result.APIKey != "" {
+			_ = p.deps.Enterprise.SaveWorkerAPIKey(ctx, name, result.APIKey)
+		}
 	}
 	if input.Action == "disable" && mark("") != nil {
 		fail(409, "路由已关闭，请重试清除保活标记")
 		return
+	}
+	if input.Action == "disable" && p.deps.Enterprise != nil {
+		_ = p.deps.Enterprise.DeleteWorkerAPIKey(ctx, name)
 	}
 	httputil.WriteJSON(w, 200, state)
 }

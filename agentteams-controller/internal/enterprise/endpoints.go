@@ -184,7 +184,14 @@ func (s *Service) MutateEndpoint(ctx context.Context, name string, req EndpointR
 			}
 			key := strings.TrimSpace(req.WorkerKey)
 			if key == "" {
-				return nil, errorf(http.StatusBadRequest, "请提供 Worker API 调用密钥")
+				// Reuse the atw_ invocation key issued by the Worker API
+				// publication flow when available.
+				if stored, err := s.WorkerAPIKey(ctx, req.Worker); err == nil && strings.TrimSpace(stored) != "" {
+					key = strings.TrimSpace(stored)
+				}
+			}
+			if key == "" {
+				return nil, errorf(http.StatusBadRequest, "请提供 Worker API 调用密钥，或先在该 Worker 的 API 发布页启用/轮换以生成可复用的 atw_ 调用密钥")
 			}
 			ref := "wk-" + randomHexID(12)
 			if err := s.Secrets.Put(ctx, ref, key); err != nil {
@@ -536,7 +543,13 @@ func (s *Service) findTarget(ctx context.Context, state *State, name string) (Ta
 	}
 	for _, agent := range state.RemoteAgents {
 		if agent.Name == name {
-			return TargetConfig{Kind: "remote", URL: agent.Endpoint, Token: agent.Token, VPC: agent.VPCID}, nil
+			token := agent.Token
+			if token == "" && agent.TokenRef != "" && s.Secrets != nil {
+				if value, err := s.Secrets.Get(ctx, agent.TokenRef); err == nil {
+					token = value
+				}
+			}
+			return TargetConfig{Kind: "remote", URL: agent.Endpoint, Token: token, VPC: agent.VPCID}, nil
 		}
 	}
 	for _, image := range state.Images {

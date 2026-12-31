@@ -843,6 +843,8 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 			mux.Handle("GET /api/v1/enterprise/mcp", enterpriseRoute(false, http.HandlerFunc(ent.MCPPolicies)))
 			mux.Handle("GET /api/v1/enterprise/mcp/{server}/tools", enterpriseRoute(false, http.HandlerFunc(ent.MCPTools)))
 			mux.Handle("PUT /api/v1/enterprise/mcp/{server}/{worker}", enterpriseRoute(false, http.HandlerFunc(ent.MCPGrant)))
+			mux.Handle("POST /api/v1/enterprise/mcp/{server}/mcp", enterpriseRoute(false, http.HandlerFunc(ent.MCPProxy)))
+			mux.Handle("POST /api/v1/enterprise/mcp/{server}/workers/{worker}/mcp", enterpriseRoute(false, http.HandlerFunc(ent.MCPProxy)))
 		}
 		if entCfg.CloudEnabled {
 			// Cloud hosting, VPC, remote agents, custom images.

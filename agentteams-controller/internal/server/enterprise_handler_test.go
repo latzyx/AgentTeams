@@ -49,13 +49,24 @@ func TestEnterpriseRoutesWired(t *testing.T) {
 		t.Fatalf("options: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Admin-only routes enforce RBAC at the controller.
+	// Scoped read routes filter by caller level; writes stay admin-only.
 	rec = httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/enterprise/resources", nil)
 	req.Header.Set("Authorization", "Bearer human-token")
 	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("resource list for scoped human: %d %s", rec.Code, rec.Body.String())
+	}
+	var scopedRes enterprise.Resources
+	if err := json.Unmarshal(rec.Body.Bytes(), &scopedRes); err != nil || len(scopedRes.DeployTargets) != 0 || len(scopedRes.MCPServers) != 0 {
+		t.Fatalf("scoped resources leaked inventory: %s", rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/enterprise/organization/preview", bytes.NewBufferString(`{"rules":null}`))
+	req.Header.Set("Authorization", "Bearer human-token")
+	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
-		t.Fatalf("resource list for non-admin: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("scoped human reached organization preview: %d %s", rec.Code, rec.Body.String())
 	}
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/enterprise/resources", nil)

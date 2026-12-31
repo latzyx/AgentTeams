@@ -19,6 +19,7 @@ import (
 	"time"
 
 	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/audit"
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
@@ -102,6 +103,10 @@ type Service struct {
 	// invocation metering (nil when AGENTTEAMS_QUOTA_ENABLED is off).
 	Quota *quota.Service
 
+	// Audit records enterprise administrative mutations through the shared
+	// audit trail when configured.
+	Audit *audit.Client
+
 	httpClient *http.Client
 
 	// activeRequests counts in-flight chat-completions requests admitted by the
@@ -135,11 +140,21 @@ type Service struct {
 	// Cloud is the cloud-provider adapter (see CloudProvider).
 	Cloud CloudProvider
 
+	// SessionStore optionally persists sessions/tickets/login states in shared
+	// storage so multiple controller replicas share one login state. When nil
+	// the in-memory maps below are used.
+	SessionStore SessionStore
+
 	// WorkerCounter reports the current Worker replica count for /autoscale.
 	// NewService installs the Kubernetes cluster counter when a client is
 	// available and the deterministic local counter otherwise; deployments
-	// may override it. It is observation-only.
+	// may override it.
 	WorkerCounter WorkerCounter
+
+	// AutoscaleExecutor applies desired replica counts to Worker lifecycle.
+	// NewService installs the Kubernetes Worker executor when a client is
+	// available; deployments may override it.
+	AutoscaleExecutor AutoscaleExecutor
 
 	mu            sync.Mutex // guards in-memory sessions, tickets and login states
 	stateMu       sync.Mutex // serializes state load/modify/save operations
@@ -161,25 +176,28 @@ func NewService(cfg Config, store Store, k8s client.Client, namespace, controlle
 		store = NewMemoryStore()
 	}
 	var counter WorkerCounter = localWorkerCounter{}
+	var executor AutoscaleExecutor
 	if k8s != nil {
 		counter = clusterWorkerCounter{client: k8s, namespace: namespace}
+		executor = k8sAutoscaleExecutor{client: k8s, namespace: namespace}
 	}
 	return &Service{
-		cfg:            cfg,
-		store:          store,
-		client:         k8s,
-		namespace:      namespace,
-		controllerName: controllerName,
-		dir:            NewDirectory(cfg),
-		httpClient:     &http.Client{Timeout: 60 * time.Second},
-		Secrets:        NewMemorySecretStore(),
-		Cloud:          mockCloudProvider{},
-		WorkerCounter:  counter,
-		semMap:         map[string]chan struct{}{},
-		sessions:       map[string]*Session{},
-		byID:           map[string]*Session{},
-		tickets:        map[string]*loginTicket{},
-		loginStates:    map[string]time.Time{},
+		cfg:               cfg,
+		store:             store,
+		client:            k8s,
+		namespace:         namespace,
+		controllerName:    controllerName,
+		dir:               NewDirectory(cfg),
+		httpClient:        &http.Client{Timeout: 60 * time.Second},
+		Secrets:           NewMemorySecretStore(),
+		Cloud:             mockCloudProvider{},
+		WorkerCounter:     counter,
+		AutoscaleExecutor: executor,
+		semMap:            map[string]chan struct{}{},
+		sessions:          map[string]*Session{},
+		byID:              map[string]*Session{},
+		tickets:           map[string]*loginTicket{},
+		loginStates:       map[string]time.Time{},
 	}
 }
 
@@ -310,7 +328,7 @@ func (s *Service) cleanupLocked(now time.Time) {
 	}
 }
 
-func (s *Service) createBrowserSession(userName, displayName, matrixUserID string, level int, teams, workers []string, matrixToken string) *Session {
+func (s *Service) createBrowserSession(ctx context.Context, userName, displayName, matrixUserID string, level int, teams, workers []string, matrixToken string) (*Session, error) {
 	now := time.Now()
 	session := &Session{
 		ID:              randomHexID(16),
@@ -322,21 +340,49 @@ func (s *Service) createBrowserSession(userName, displayName, matrixUserID strin
 		PermissionLevel: level,
 		Teams:           append([]string(nil), teams...),
 		Workers:         append([]string(nil), workers...),
+		Issued:          now,
 		Expires:         now.Add(sessionTTL),
 		MatrixToken:     matrixToken,
 		HumanBound:      true,
 	}
+	if s.SessionStore != nil {
+		err := s.mutateSessionDoc(ctx, func(doc *SessionDoc) (bool, error) {
+			doc.cleanup(now)
+			doc.Sessions = append(doc.Sessions, session)
+			return true, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return session, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cleanupLocked(now)
-	return s.issueSessionLocked(session)
+	return s.issueSessionLocked(session), nil
 }
 
 func (s *Service) sessionByToken(token string) *Session {
+	return s.sessionByTokenContext(context.Background(), token)
+}
+
+func (s *Service) sessionByTokenContext(ctx context.Context, token string) *Session {
 	if !strings.HasPrefix(token, "ates_") {
 		return nil
 	}
 	now := time.Now()
+	if s.SessionStore != nil {
+		doc, err := s.loadSessionDoc(ctx)
+		if err != nil {
+			return nil
+		}
+		sess := doc.byToken(token)
+		if sess == nil || !now.Before(sess.Expires) {
+			return nil
+		}
+		cp := *sess
+		return &cp
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sess := s.sessions[token]
@@ -372,7 +418,7 @@ func (s *Service) IssueAPITokenContext(ctx context.Context, caller *authpkg.Call
 		level = 1
 	}
 	humanBound := false
-	if parent := s.sessionByToken(rawToken); parent != nil {
+	if parent := s.sessionByTokenContext(ctx, rawToken); parent != nil {
 		parentID = parent.ID
 		displayName = parent.DisplayName
 		matrixUserID = parent.MatrixUserID
@@ -397,8 +443,19 @@ func (s *Service) IssueAPITokenContext(ctx context.Context, caller *authpkg.Call
 		PermissionLevel: level,
 		Teams:           teams,
 		Workers:         workers,
+		Issued:          now,
 		Expires:         expires,
 		HumanBound:      humanBound,
+	}
+	if s.SessionStore != nil {
+		if err := s.mutateSessionDoc(ctx, func(doc *SessionDoc) (bool, error) {
+			doc.cleanup(now)
+			doc.Sessions = append(doc.Sessions, session)
+			return true, nil
+		}); err != nil {
+			return nil, err
+		}
+		return session, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -427,19 +484,27 @@ func (s *Service) callerHumanBound(ctx context.Context, caller *authpkg.CallerId
 // ListSessions returns all active sessions.
 func (s *Service) ListSessions() []SessionView {
 	now := time.Now()
+	var views []SessionView
+	if s.SessionStore != nil {
+		doc, err := s.loadSessionDoc(context.Background())
+		if err != nil {
+			return []SessionView{}
+		}
+		for _, sess := range doc.Sessions {
+			if sess == nil || !now.Before(sess.Expires) {
+				continue
+			}
+			views = append(views, sessionViewOf(sess))
+		}
+		sortSessionViewsSort(views)
+		return views
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cleanupLocked(now)
 	out := make([]SessionView, 0, len(s.sessions))
 	for _, sess := range s.sessions {
-		out = append(out, SessionView{
-			ID:          sess.ID,
-			Kind:        sess.Kind,
-			DisplayName: sess.DisplayName,
-			UserID:      sess.MatrixUserID,
-			Issued:      sess.Issued.UTC().Format(time.RFC3339),
-			Expires:     sess.Expires.UTC().Format(time.RFC3339),
-		})
+		out = append(out, sessionViewOf(sess))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Issued != out[j].Issued {
@@ -450,9 +515,54 @@ func (s *Service) ListSessions() []SessionView {
 	return out
 }
 
+func sessionViewOf(sess *Session) SessionView {
+	return SessionView{
+		ID:          sess.ID,
+		Kind:        sess.Kind,
+		DisplayName: sess.DisplayName,
+		UserID:      sess.MatrixUserID,
+		Issued:      sess.Issued.UTC().Format(time.RFC3339),
+		Expires:     sess.Expires.UTC().Format(time.RFC3339),
+	}
+}
+
+// sortSessionViews orders session views newest-first by issued time, then ID.
+func sortSessionViewsSort(out []SessionView) {
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Issued != out[j].Issued {
+			return out[i].Issued > out[j].Issued
+		}
+		return out[i].ID < out[j].ID
+	})
+}
+
 // RevokeSession removes a session and any API tokens derived from it
 // (transitively across chained derivations).
 func (s *Service) RevokeSession(id string) bool {
+	if s.SessionStore != nil {
+		revoked := false
+		err := s.mutateSessionDoc(context.Background(), func(doc *SessionDoc) (bool, error) {
+			now := time.Now()
+			doc.cleanup(now)
+			found := false
+			for _, sess := range doc.Sessions {
+				if sess != nil && sess.ID == id {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false, nil
+			}
+			doc.removeSessions(doc.descendants(map[string]bool{id: true}))
+			revoked = true
+			return true, nil
+		})
+		if err != nil {
+			return false
+		}
+		return revoked
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cleanupLocked(time.Now())
@@ -489,6 +599,24 @@ func (s *Service) Logout(rawToken string) bool {
 	if !strings.HasPrefix(rawToken, "ates_") {
 		return false
 	}
+	if s.SessionStore != nil {
+		revoked := false
+		err := s.mutateSessionDoc(context.Background(), func(doc *SessionDoc) (bool, error) {
+			now := time.Now()
+			doc.cleanup(now)
+			sess := doc.byToken(rawToken)
+			if sess == nil {
+				return false, nil
+			}
+			doc.removeSessions(doc.descendants(map[string]bool{sess.ID: true}))
+			revoked = true
+			return true, nil
+		})
+		if err != nil {
+			return false
+		}
+		return revoked
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cleanupLocked(time.Now())
@@ -510,7 +638,7 @@ func (s *Service) Authenticate(ctx context.Context, token string) (*authpkg.Call
 	if !strings.HasPrefix(token, "ates_") {
 		return nil, fmt.Errorf("%w: not an enterprise token", authpkg.ErrNotApplicable)
 	}
-	sess := s.sessionByToken(token)
+	sess := s.sessionByTokenContext(ctx, token)
 	if sess == nil {
 		return nil, errors.New("enterprise session expired or revoked")
 	}
@@ -597,6 +725,27 @@ func (s *Service) revokeSessionsForUser(userName string) {
 	if userName == "" {
 		return
 	}
+	if s.SessionStore != nil {
+		ctx := context.Background()
+		err := s.mutateSessionDoc(ctx, func(doc *SessionDoc) (bool, error) {
+			doc.cleanup(time.Now())
+			seed := map[string]bool{}
+			for _, sess := range doc.Sessions {
+				if sess != nil && sess.UserName == userName {
+					seed[sess.ID] = true
+				}
+			}
+			if len(seed) == 0 {
+				return false, nil
+			}
+			doc.removeSessions(doc.descendants(seed))
+			return true, nil
+		})
+		if err != nil {
+			log.Printf("[enterprise] revoke sessions for %q failed: %v", userName, err)
+		}
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cleanupLocked(time.Now())
@@ -627,7 +776,7 @@ func (s *Service) revokeSessionsForUser(userName string) {
 // re-checks its Human binding, so offboarded or removed members lose proxy
 // access immediately just like Authenticate.
 func (s *Service) MatrixSession(ctx context.Context, token string) (*Session, error) {
-	sess := s.sessionByToken(token)
+	sess := s.sessionByTokenContext(ctx, token)
 	if sess == nil {
 		return nil, errors.New("企业会话无效或已失效")
 	}
@@ -645,6 +794,18 @@ func (s *Service) StartLogin(redirectURI string) (string, error) {
 		return "", errors.New("wecom login is not configured")
 	}
 	state := randomString(16)
+	if s.SessionStore != nil {
+		ctx := context.Background()
+		if err := s.mutateSessionDoc(ctx, func(doc *SessionDoc) (bool, error) {
+			now := time.Now()
+			doc.cleanup(now)
+			doc.LoginStates[state] = now.Add(loginStateTTL)
+			return true, nil
+		}); err != nil {
+			return "", err
+		}
+		return s.dir.AuthorizeURL(state, redirectURI), nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cleanupLocked(time.Now())
@@ -654,6 +815,23 @@ func (s *Service) StartLogin(redirectURI string) (string, error) {
 
 // ConsumeLoginState validates and removes a login state.
 func (s *Service) ConsumeLoginState(state string) bool {
+	if s.SessionStore != nil {
+		valid := false
+		err := s.mutateSessionDoc(context.Background(), func(doc *SessionDoc) (bool, error) {
+			now := time.Now()
+			exp, ok := doc.LoginStates[state]
+			if !ok {
+				return false, nil
+			}
+			delete(doc.LoginStates, state)
+			valid = now.Before(exp)
+			return true, nil
+		})
+		if err != nil {
+			return false
+		}
+		return valid
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	exp, ok := s.loginStates[state]
@@ -668,6 +846,14 @@ func (s *Service) ConsumeLoginState(state string) bool {
 // ValidLoginState reports whether state is a live pending login state without
 // consuming it.
 func (s *Service) ValidLoginState(state string) bool {
+	if s.SessionStore != nil {
+		doc, err := s.loadSessionDoc(context.Background())
+		if err != nil {
+			return false
+		}
+		exp, ok := doc.LoginStates[state]
+		return ok && time.Now().Before(exp)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	exp, ok := s.loginStates[state]
@@ -716,10 +902,7 @@ func (s *Service) CompleteLogin(ctx context.Context, code string) (string, error
 		}
 	}
 	ticket := randomString(32)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.cleanupLocked(time.Now())
-	s.tickets[ticket] = &loginTicket{
+	entry := &loginTicket{
 		UserName:        member.Human,
 		DisplayName:     member.Name,
 		MatrixUserID:    matrixUserID,
@@ -728,23 +911,65 @@ func (s *Service) CompleteLogin(ctx context.Context, code string) (string, error
 		Workers:         append([]string(nil), member.Workers...),
 		Expires:         time.Now().Add(ticketTTL),
 	}
+	if s.SessionStore != nil {
+		if err := s.mutateSessionDoc(ctx, func(doc *SessionDoc) (bool, error) {
+			now := time.Now()
+			doc.cleanup(now)
+			doc.Tickets[ticket] = entry
+			return true, nil
+		}); err != nil {
+			return "", err
+		}
+		return ticket, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleanupLocked(time.Now())
+	s.tickets[ticket] = entry
 	return ticket, nil
 }
 
 // ExchangeTicket consumes a one-use ticket and creates a browser session.
 // It returns the dashboard login payload and the session.
 func (s *Service) ExchangeTicket(ctx context.Context, ticket string) (map[string]any, *Session, error) {
-	s.mu.Lock()
-	entry := s.tickets[ticket]
-	now := time.Now()
-	if entry == nil || !now.Before(entry.Expires) {
+	var cp loginTicket
+	if s.SessionStore != nil {
+		valid := false
+		err := s.mutateSessionDoc(ctx, func(doc *SessionDoc) (bool, error) {
+			now := time.Now()
+			doc.cleanup(now)
+			entry := doc.Tickets[ticket]
+			if entry == nil || !now.Before(entry.Expires) {
+				if entry != nil {
+					delete(doc.Tickets, ticket)
+					return true, nil
+				}
+				return false, nil
+			}
+			delete(doc.Tickets, ticket)
+			cp = *entry
+			valid = true
+			return true, nil
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		if !valid {
+			return nil, nil, errors.New("登录凭据无效或已过期")
+		}
+	} else {
+		s.mu.Lock()
+		entry := s.tickets[ticket]
+		now := time.Now()
+		if entry == nil || !now.Before(entry.Expires) {
+			delete(s.tickets, ticket)
+			s.mu.Unlock()
+			return nil, nil, errors.New("登录凭据无效或已过期")
+		}
 		delete(s.tickets, ticket)
+		cp = *entry
 		s.mu.Unlock()
-		return nil, nil, errors.New("登录凭据无效或已过期")
 	}
-	delete(s.tickets, ticket)
-	cp := *entry
-	s.mu.Unlock()
 
 	matrixToken := ""
 	if s.MatrixToken != nil {
@@ -757,7 +982,10 @@ func (s *Service) ExchangeTicket(ctx context.Context, ticket string) (map[string
 			log.Printf("[enterprise] obtain Matrix token for human %q failed: %v", cp.UserName, err)
 		}
 	}
-	session := s.createBrowserSession(cp.UserName, cp.DisplayName, cp.MatrixUserID, cp.PermissionLevel, cp.Teams, cp.Workers, matrixToken)
+	session, err := s.createBrowserSession(ctx, cp.UserName, cp.DisplayName, cp.MatrixUserID, cp.PermissionLevel, cp.Teams, cp.Workers, matrixToken)
+	if err != nil {
+		return nil, nil, err
+	}
 	teams := cp.Teams
 	if teams == nil {
 		teams = []string{}

@@ -54,6 +54,8 @@ type AutoscaleStatus struct {
 	ActiveRequests int             `json:"activeRequests"`
 	Workers        int             `json:"workers"`
 	DesiredWorkers int             `json:"desiredWorkers"`
+	Applied        bool            `json:"applied,omitempty"`
+	Scaled         int             `json:"scaled,omitempty"`
 }
 
 // AutoscaleMetrics is the in-flight load snapshot fed to a Scaler.
@@ -296,6 +298,7 @@ func (s *Service) RemoteAgents(ctx context.Context) ([]RemoteAgent, error) {
 	out := make([]RemoteAgent, 0, len(state.RemoteAgents))
 	for _, agent := range state.RemoteAgents {
 		agent.Token = ""
+		agent.TokenRef = ""
 		out = append(out, agent)
 	}
 	return out, nil
@@ -338,15 +341,28 @@ func (s *Service) RegisterRemoteAgent(ctx context.Context, req RemoteAgentReques
 		Name:         name,
 		Runtime:      runtime,
 		Endpoint:     endpoint,
-		Token:        req.Token,
 		VPCID:        req.VPCID,
 		KeepRuntime:  true,
 		Status:       "registered",
 		RegisteredAt: time.Now().UTC().Format(time.RFC3339),
 	}
+	if token := strings.TrimSpace(req.Token); token != "" {
+		ref := "ra-" + name
+		if s.Secrets != nil {
+			if err := s.Secrets.Put(ctx, ref, token); err != nil {
+				return nil, errorf(http.StatusInternalServerError, "保存远程 Agent 凭据失败：%v", err)
+			}
+			agent.TokenRef = ref
+		} else {
+			agent.Token = token
+		}
+	}
 	replaced := false
 	for i := range state.RemoteAgents {
 		if state.RemoteAgents[i].Name == name {
+			if agent.TokenRef == "" && state.RemoteAgents[i].TokenRef != "" && req.Token == "" {
+				agent.TokenRef = state.RemoteAgents[i].TokenRef
+			}
 			state.RemoteAgents[i] = agent
 			replaced = true
 			break
@@ -360,6 +376,7 @@ func (s *Service) RegisterRemoteAgent(ctx context.Context, req RemoteAgentReques
 	}
 	view := agent
 	view.Token = ""
+	view.TokenRef = ""
 	return &view, nil
 }
 
@@ -380,6 +397,9 @@ func (s *Service) DeleteRemoteAgent(ctx context.Context, name string) error {
 	}
 	if index < 0 {
 		return errorf(http.StatusNotFound, "远程 Agent 不存在")
+	}
+	if s.Secrets != nil && state.RemoteAgents[index].TokenRef != "" {
+		_ = s.Secrets.Delete(ctx, state.RemoteAgents[index].TokenRef)
 	}
 	state.RemoteAgents = append(state.RemoteAgents[:index], state.RemoteAgents[index+1:]...)
 	return s.saveState(ctx, state)
@@ -508,14 +528,11 @@ func (s *Service) PutAutoscale(ctx context.Context, policy AutoscalePolicy) (*Au
 	return s.autoscaleStatus(ctx, state)
 }
 
-// EvaluateAutoscale computes the desired worker count for the current load
-// and reports the counter's current worker count.
+// EvaluateAutoscale computes the desired worker count for the current load,
+// reports the counter's current worker count, and applies the target through
+// the autoscale executor when the policy is enabled.
 func (s *Service) EvaluateAutoscale(ctx context.Context) (*AutoscaleStatus, error) {
-	state, err := s.cachedState(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return s.autoscaleStatus(ctx, state)
+	return s.ReconcileAutoscale(ctx)
 }
 
 func (s *Service) autoscaleStatus(ctx context.Context, state *State) (*AutoscaleStatus, error) {

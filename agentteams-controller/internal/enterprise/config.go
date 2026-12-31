@@ -53,7 +53,7 @@ type Config struct {
 	SyncInterval   int
 	Targets        map[string]TargetConfig
 
-	// Experimental capability flags. All are off by default; see
+	// Capability flags. All are off by default; see
 	// docs/design/enterprise.md for their exact implementation status.
 	MCPEnabled       bool
 	CloudEnabled     bool
@@ -76,9 +76,9 @@ type Config struct {
 //	AGENTTEAMS_ENTERPRISE_DASHBOARD_URL    dashboard base path (default /dashboard)
 //	AGENTTEAMS_WECOM_SYNC_INTERVAL_SECONDS automatic directory sync cadence (0 = manual)
 //	AGENTTEAMS_ENTERPRISE_TARGETS          JSON map target name -> TargetConfig
-//	AGENTTEAMS_ENTERPRISE_MCP_ENABLED       experimental MCP tool-policy registry
-//	AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED     experimental cloud/VPC/remote/image registry
-//	AGENTTEAMS_ENTERPRISE_AUTOSCALE_ENABLED experimental autoscale policy/reporting
+//	AGENTTEAMS_ENTERPRISE_MCP_ENABLED       enable enforced MCP tool-policy proxy
+//	AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED     enable cloud/VPC/remote/image management
+//	AGENTTEAMS_ENTERPRISE_AUTOSCALE_ENABLED enable autoscale policy and Worker executor
 func LoadConfig() Config {
 	mockMode := envBool("AGENTTEAMS_ENTERPRISE_MOCK")
 	corp := strings.TrimSpace(os.Getenv("AGENTTEAMS_WECOM_CORP_ID"))

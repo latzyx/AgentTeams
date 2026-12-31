@@ -122,6 +122,7 @@ type RemoteAgent struct {
 	Runtime      string `json:"runtime"`
 	Endpoint     string `json:"endpoint"`
 	Token        string `json:"token,omitempty"`
+	TokenRef     string `json:"tokenRef,omitempty"`
 	VPCID        string `json:"vpcId,omitempty"`
 	KeepRuntime  bool   `json:"keepRuntime"`
 	Status       string `json:"status"`

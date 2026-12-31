@@ -272,7 +272,7 @@ controller:
   speechSecret: ""
   # Set AGENTTEAMS_VOICE_NAVIGATION_MODEL here to override credentials.defaultModel for voice navigation.
   env: {}
-  # Enterprise edition API (opt-in, experimental). See docs/design/enterprise.md.
+  # Enterprise edition API (opt-in). See docs/design/enterprise.md.
   enterprise:
     enabled: false
     mock: false

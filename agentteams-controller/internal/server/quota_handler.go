@@ -27,7 +27,7 @@ func newQuotaHandler(svc *quota.Service) *quotaHandler {
 }
 
 func isFullQuotaAdmin(caller *authpkg.CallerIdentity) bool {
-	return caller != nil && (caller.Role == authpkg.RoleAdmin || caller.Role == authpkg.RoleManager)
+	return caller != nil && (caller.Role == authpkg.RoleAdmin || caller.Role == authpkg.RoleManager || caller.HumanPermissionLevel == 1)
 }
 
 // writeQuotaExceeded writes the unified quota_exceeded error body and maps the

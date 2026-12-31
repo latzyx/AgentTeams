@@ -91,7 +91,7 @@ func callerOf(r *http.Request) *authpkg.CallerIdentity {
 }
 
 func isAdminCaller(c *authpkg.CallerIdentity) bool {
-	return c != nil && (c.Role == authpkg.RoleAdmin || c.Role == authpkg.RoleManager)
+	return c != nil && (c.Role == authpkg.RoleAdmin || c.Role == authpkg.RoleManager || c.HumanPermissionLevel == 1)
 }
 
 func callerTeams(c *authpkg.CallerIdentity) []string {

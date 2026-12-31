@@ -192,6 +192,9 @@ func (a *App) Start(ctx context.Context) error {
 	if a.remoteClientCache != nil {
 		a.remoteClientCache.StartMaintenanceLoop(ctx)
 	}
+	if a.enterprise != nil && a.enterprise.Config().AutoscaleEnabled {
+		a.wg.Go(func() { a.enterprise.RunAutoscaleLoop(ctx) })
+	}
 
 	// Run cluster initialization only after this instance becomes the leader.
 	// In embedded mode (no leader election) Elected() closes immediately.
@@ -583,8 +586,10 @@ func (a *App) initAuth(ctx context.Context) error {
 		}
 		a.enterprise = enterprise.NewService(entCfg, entStore, entClient, a.namespace, a.cfg.ControllerName)
 		a.enterprise.OSS = a.oss
+		a.enterprise.Audit = audit.NewClient(a.oss)
 		if a.oss != nil {
 			a.enterprise.Secrets = &enterprise.OSSSecretStore{OSS: a.oss}
+			a.enterprise.SessionStore = &enterprise.OSSSessionStore{OSS: a.oss}
 		}
 		logger.Info("enterprise API enabled", "mockMode", entCfg.MockMode, "mcp", entCfg.MCPEnabled, "cloud", entCfg.CloudEnabled, "autoscale", entCfg.AutoscaleEnabled)
 		if a.quota != nil {
@@ -988,6 +993,15 @@ func (a *App) initHTTPServer(_ context.Context) error {
 				return "", err
 			}
 			return "http://" + ip + ":18961/v1/chat/completions", nil
+		}
+		if a.cfg.WorkerEnv.AIGatewayURL != "" && a.mgr != nil {
+			a.enterprise.WorkerInvoker = enterprise.GatewayWorkerInvoker{
+				Client:     a.mgr.GetClient(),
+				Namespace:  a.namespace,
+				GatewayURL: a.cfg.WorkerEnv.AIGatewayURL,
+				Secrets:    a.enterprise.Secrets,
+				HTTP:       &http.Client{Timeout: 300 * time.Second},
+			}
 		}
 	}
 	a.httpServer = server.NewHTTPServer(a.cfg.HTTPAddr, server.ServerDeps{

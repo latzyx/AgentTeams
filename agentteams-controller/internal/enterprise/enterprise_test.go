@@ -577,12 +577,24 @@ func TestHTTPHandlerContracts(t *testing.T) {
 		t.Fatalf("options: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Admin-only route denies non-admin and accepts admin.
+	// Scoped routes filter by caller level: non-admin reads are allowed but
+	// only return the caller's own organization/resources scope.
 	nonAdmin := httptest.NewRequest(http.MethodGet, "/api/v1/enterprise/organization", nil).WithContext(context.WithValue(ctx, authpkg.CallerKeyForTest(), &authpkg.CallerIdentity{Role: authpkg.RoleHuman, HumanPermissionLevel: 2, Username: "u"}))
 	rec = httptest.NewRecorder()
 	h.Organization(rec, nonAdmin)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected scoped 200 for non-admin, got %d", rec.Code)
+	}
+	var scopedOrg Organization
+	if err := json.Unmarshal(rec.Body.Bytes(), &scopedOrg); err != nil || len(scopedOrg.Members) != 0 || len(scopedOrg.Rules) != 0 || scopedOrg.Departments == nil {
+		t.Fatalf("scoped organization leaked data: %s", rec.Body.String())
+	}
+	// Organization writes remain administrator-only.
+	previewNonAdmin := httptest.NewRequest(http.MethodPost, "/api/v1/enterprise/organization/preview", strings.NewReader(`{"rules":null}`)).WithContext(context.WithValue(ctx, authpkg.CallerKeyForTest(), &authpkg.CallerIdentity{Role: authpkg.RoleHuman, HumanPermissionLevel: 2, Username: "u"}))
+	rec = httptest.NewRecorder()
+	h.OrganizationPreview(rec, previewNonAdmin)
 	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for non-admin, got %d", rec.Code)
+		t.Fatalf("expected 403 for non-admin preview, got %d", rec.Code)
 	}
 	adminReq := httptest.NewRequest(http.MethodGet, "/api/v1/enterprise/organization", nil).WithContext(adminCtx())
 	rec = httptest.NewRecorder()

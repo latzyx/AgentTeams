@@ -9,6 +9,7 @@ import (
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -364,10 +365,11 @@ func mockMatrixResponse(path, userID string) any {
 // ---------- Organization ----------
 
 func (h *Handler) Organization(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.requireAdmin(w, r); !ok {
+	caller, ok := h.requireCaller(w, r)
+	if !ok {
 		return
 	}
-	org, err := h.svc.Organization(r.Context())
+	org, err := h.svc.OrganizationFor(r.Context(), caller)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -395,7 +397,8 @@ func (h *Handler) OrganizationPreview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) OrganizationSync(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.requireAdmin(w, r); !ok {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	var body struct {
@@ -412,14 +415,16 @@ func (h *Handler) OrganizationSync(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	h.svc.RecordAudit(r.Context(), caller, "enterprise_org_sync", "organization", "members="+strconv.Itoa(plan.Total))
 	writeJSON(w, http.StatusOK, plan)
 }
 
 func (h *Handler) Resources(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.requireAdmin(w, r); !ok {
+	caller, ok := h.requireCaller(w, r)
+	if !ok {
 		return
 	}
-	res, err := h.svc.Resources(r.Context())
+	res, err := h.svc.ResourcesFor(r.Context(), caller)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -437,7 +442,8 @@ func (h *Handler) Sessions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) DeleteSession(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.requireAdmin(w, r); !ok {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	id := r.PathValue("id")
@@ -449,6 +455,7 @@ func (h *Handler) DeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errorf(http.StatusNotFound, "会话不存在"))
 		return
 	}
+	h.svc.RecordAudit(r.Context(), caller, "enterprise_session_revoke", id, "")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -484,7 +491,8 @@ func (h *Handler) Endpoints(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) MutateEndpoint(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.requireAdmin(w, r); !ok {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	var req EndpointRequest
@@ -497,6 +505,7 @@ func (h *Handler) MutateEndpoint(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	h.svc.RecordAudit(r.Context(), caller, "enterprise_endpoint_"+req.Action, r.PathValue("name"), "version="+req.Version)
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -531,14 +540,45 @@ func (h *Handler) requireFeature(w http.ResponseWriter, enabled bool, name strin
 
 // ---------- MCP tool grants ----------
 
+// MCPProxy is the enforced tool-call execution path: workers route MCP JSON-RPC
+// requests here and tools/call is checked against their tool grant.
+func (h *Handler) MCPProxy(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().MCPEnabled, "MCP 工具策略") {
+		return
+	}
+	caller, ok := h.requireCaller(w, r)
+	if !ok {
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		writeErr(w, errorf(http.StatusBadRequest, "读取请求失败"))
+		return
+	}
+	worker := r.PathValue("worker")
+	if worker == "" {
+		worker = r.URL.Query().Get("worker")
+	}
+	data, status, err := h.svc.MCPProxy(r.Context(), caller, r.PathValue("server"), worker, body)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
 func (h *Handler) MCPPolicies(w http.ResponseWriter, r *http.Request) {
 	if !h.requireFeature(w, h.svc.Config().MCPEnabled, "MCP 工具策略") {
 		return
 	}
-	if _, ok := h.requireAdmin(w, r); !ok {
+	caller, ok := h.requireCaller(w, r)
+	if !ok {
 		return
 	}
-	policies, err := h.svc.MCPPolicies(r.Context())
+	policies, err := h.svc.MCPPoliciesFor(r.Context(), caller)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -565,7 +605,8 @@ func (h *Handler) MCPGrant(w http.ResponseWriter, r *http.Request) {
 	if !h.requireFeature(w, h.svc.Config().MCPEnabled, "MCP 工具策略") {
 		return
 	}
-	if _, ok := h.requireAdmin(w, r); !ok {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	var body struct {
@@ -581,6 +622,7 @@ func (h *Handler) MCPGrant(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	h.svc.RecordAudit(r.Context(), caller, "enterprise_mcp_grant", r.PathValue("server")+"/"+r.PathValue("worker"), "tools="+strings.Join(policy.Tools, ","))
 	writeJSON(w, http.StatusOK, policy)
 }
 
@@ -605,7 +647,8 @@ func (h *Handler) CreateVPC(w http.ResponseWriter, r *http.Request) {
 	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
 		return
 	}
-	if _, ok := h.requireAdmin(w, r); !ok {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	var req VPCRequest
@@ -618,6 +661,7 @@ func (h *Handler) CreateVPC(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	h.svc.RecordAudit(r.Context(), caller, "enterprise_vpc_create", vpc.ID, "name="+vpc.Name)
 	writeJSON(w, http.StatusCreated, vpc)
 }
 
@@ -625,13 +669,15 @@ func (h *Handler) DeleteVPC(w http.ResponseWriter, r *http.Request) {
 	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
 		return
 	}
-	if _, ok := h.requireAdmin(w, r); !ok {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	if err := h.svc.DeleteVPC(r.Context(), r.PathValue("id")); err != nil {
 		writeErr(w, err)
 		return
 	}
+	h.svc.RecordAudit(r.Context(), caller, "enterprise_vpc_delete", r.PathValue("id"), "")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -669,7 +715,8 @@ func (h *Handler) RegisterRemoteAgent(w http.ResponseWriter, r *http.Request) {
 	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
 		return
 	}
-	if _, ok := h.requireAdmin(w, r); !ok {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	var req RemoteAgentRequest
@@ -682,6 +729,7 @@ func (h *Handler) RegisterRemoteAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	h.svc.RecordAudit(r.Context(), caller, "enterprise_remote_agent_register", agent.Name, "runtime="+agent.Runtime)
 	writeJSON(w, http.StatusCreated, agent)
 }
 
@@ -689,13 +737,15 @@ func (h *Handler) DeleteRemoteAgent(w http.ResponseWriter, r *http.Request) {
 	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
 		return
 	}
-	if _, ok := h.requireAdmin(w, r); !ok {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	if err := h.svc.DeleteRemoteAgent(r.Context(), r.PathValue("name")); err != nil {
 		writeErr(w, err)
 		return
 	}
+	h.svc.RecordAudit(r.Context(), caller, "enterprise_remote_agent_delete", r.PathValue("name"), "")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -718,7 +768,8 @@ func (h *Handler) RegisterImage(w http.ResponseWriter, r *http.Request) {
 	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
 		return
 	}
-	if _, ok := h.requireAdmin(w, r); !ok {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	var req ImageRequest
@@ -731,6 +782,7 @@ func (h *Handler) RegisterImage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	h.svc.RecordAudit(r.Context(), caller, "enterprise_image_register", image.Name, "image="+image.Image)
 	writeJSON(w, http.StatusCreated, image)
 }
 
@@ -738,13 +790,15 @@ func (h *Handler) DeleteImage(w http.ResponseWriter, r *http.Request) {
 	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
 		return
 	}
-	if _, ok := h.requireAdmin(w, r); !ok {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	if err := h.svc.DeleteImage(r.Context(), r.PathValue("name")); err != nil {
 		writeErr(w, err)
 		return
 	}
+	h.svc.RecordAudit(r.Context(), caller, "enterprise_image_delete", r.PathValue("name"), "")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -769,7 +823,8 @@ func (h *Handler) PutAutoscale(w http.ResponseWriter, r *http.Request) {
 	if !h.requireFeature(w, h.svc.Config().AutoscaleEnabled, "弹性伸缩") {
 		return
 	}
-	if _, ok := h.requireAdmin(w, r); !ok {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	var policy AutoscalePolicy
@@ -782,6 +837,7 @@ func (h *Handler) PutAutoscale(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	h.svc.RecordAudit(r.Context(), caller, "enterprise_autoscale_update", "autoscale", "enabled="+strconv.FormatBool(policy.Enabled))
 	writeJSON(w, http.StatusOK, status)
 }
 
@@ -789,13 +845,17 @@ func (h *Handler) EvaluateAutoscale(w http.ResponseWriter, r *http.Request) {
 	if !h.requireFeature(w, h.svc.Config().AutoscaleEnabled, "弹性伸缩") {
 		return
 	}
-	if _, ok := h.requireAdmin(w, r); !ok {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	status, err := h.svc.EvaluateAutoscale(r.Context())
 	if err != nil {
 		writeErr(w, err)
 		return
+	}
+	if status.Applied {
+		h.svc.RecordAudit(r.Context(), caller, "enterprise_autoscale_apply", "autoscale", "desired="+strconv.Itoa(status.DesiredWorkers)+" changed="+strconv.Itoa(status.Scaled))
 	}
 	writeJSON(w, http.StatusOK, status)
 }

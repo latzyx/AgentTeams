@@ -1,4 +1,4 @@
-# Enterprise Edition API (Opt-in, Experimental)
+# Enterprise Edition API (Opt-in)
 
 This document defines the backend contract for the opt-in enterprise
 capabilities under `/api/v1/enterprise`, together with their exact
@@ -6,8 +6,8 @@ implementation status. It is the source of truth shared with the Dashboard
 implementation (`agentteams-dashboard`).
 
 The enterprise API is **disabled by default**. Enable it explicitly with
-`AGENTTEAMS_ENTERPRISE_ENABLED=1`; experimental capabilities have their own
-additional flags (see Configuration). Helm exposes these settings under
+`AGENTTEAMS_ENTERPRISE_ENABLED=1`; additional capabilities have their own
+flags (see Configuration). Helm exposes these settings under
 `controller.enterprise.*` and `dashboard.enterpriseEnabled`; the local
 installer still relies on container environment variables (see Deployment notes).
 
@@ -16,13 +16,14 @@ installer still relies on container environment variables (see Deployment notes)
 | Capability | Status | Notes |
 |------------|--------|-------|
 | Enterprise SSO login + org directory sync | Implemented (WeCom adapter; requires explicit configuration) | Synced Humans carry `spec.identitySource{issuer:"wecom",subject:<userId>}` and are provisioned through the `external_sso` identity source (no legacy initial password). Offboarding calls `EnsureDeactivated` (Matrix account deactivation) and revokes enterprise sessions. |
-| Enterprise session + API tokens (`ates_`) | Implemented | Controller-memory sessions; single-replica semantics. |
+| Enterprise session + API tokens (`ates_`) | Implemented | Persisted at `enterprise/sessions.json` with ETag conditional writes when object storage is configured, so multiple controller replicas share sessions, tickets and login states; falls back to in-memory storage without object storage. |
 | Agent inbound auth + Endpoint invocation keys (`atk_`) | Implemented | `atk_` is accepted only on the owning endpoint's chat-completions route. |
-| Endpoint release management (`/endpoints`, chat completions) | Implemented | Workers must already have Worker API publication enabled; the invocation key is stored in the secret store, never in the state document. |
-| MCP tool-level authorization policies | **Experimental — registry only** | Flag `AGENTTEAMS_ENTERPRISE_MCP_ENABLED`. Policies are stored and discoverable tools are validated; **no request path consumes them yet** (they do not restrict tool calls). |
-| Autoscaling policy / status | **Experimental — observation only** | Flag `AGENTTEAMS_ENTERPRISE_AUTOSCALE_ENABLED`. Computes a recommendation and reports a worker count; **no scaling executor is wired** (it does not create/wake/sleep Workers). |
-| Cloud hosting + enterprise VPC | **Experimental — mock cloud provider** | Flag `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED`. `Service.Cloud` is a replaceable `CloudProvider` adapter; the default `mockCloudProvider` performs no real provisioning and always reports `connected`, `latencyMs: 0`. |
-| Remote agents / custom images | **Experimental — registry only** | Flag `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED`. Records metadata and exposes them as deployment targets; no runtime/Pod creation. |
+| Endpoint release management (`/endpoints`, chat completions) | Implemented | Workers must have Worker API publication enabled. Publishing a Worker API through the existing page stores the issued `atw_` invocation key in the secret store, and Endpoint `stage` reuses it automatically (no manual copy); chat invocations route through the configured AI gateway using the published Worker domain and `atw_` key. |
+| Permission levels & scoped reads | Implemented | Admin (L1) has full read/write; L2/L3 read organization/resources/tool-grants bounded by `accessibleTeams`/`accessibleWorkers` and WeCom rule-derived scopes; all enterprise mutations are written to the shared audit trail. |
+| MCP tool-level authorization policies | Implemented (enforced proxy) | Flag `AGENTTEAMS_ENTERPRISE_MCP_ENABLED`. Policies are stored, validated against discovered tools, and enforced by the Controller MCP proxy (`POST /api/v1/enterprise/mcp/{server}/mcp`): `tools/call` is denied unless explicitly granted for that worker, `tools/list` is filtered to granted tools. Workers must route their MCP endpoint through this proxy to be intercepted. |
+| Autoscaling policy / status | Implemented (Worker executor) | Flag `AGENTTEAMS_ENTERPRISE_AUTOSCALE_ENABLED`. Computes the desired replica count and applies it to managed Worker CRs (waking Sleeping workers / sleeping excess unprotected Running workers) on `POST /autoscale/evaluate` and via the background reconcile loop. Published Workers are never forced to sleep. |
+| Cloud hosting + enterprise VPC | Configurable adapter; local provider only | Flag `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED`. `Service.Cloud` is a replaceable `CloudProvider` adapter; the default local provider records attachments and reports connectivity without provisioning real cloud network resources. A real cloud provider adapter is required before production use. |
+| Remote agents / custom images | Implemented remote forwarding; image hosting registry-only | Flag `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED`. Remote agents are callable as Endpoint targets and their bearer token is stored in the secret store (not `state.json`). Custom images are validated registration records exposed as managed deployment targets; building/running image containers is not implemented in the controller. |
 
 All responses are JSON. Errors are `{"error":"<message>"}` with an appropriate
 HTTP status (400/401/403/404/409/429/502/503). Request bodies must be a single
@@ -46,9 +47,9 @@ JSON value; trailing data after the first object is rejected with 400.
 | `AGENTTEAMS_MATRIX_DOMAIN`, `AGENTTEAMS_MATRIX_URL` | deployment defaults | Matrix domain and homeserver URL used by login/proxy. |
 | `AGENTTEAMS_ENTERPRISE_TARGETS` | `{}` | JSON map `name -> {kind:"remote"|"managed", url, token, image, vpc, model, healthUrl}`. |
 | `AGENTTEAMS_ENTERPRISE_MANAGED_AGENTS` | — | Helm-generated managed Agent inventory (`alias -> {service,image,model}`); per-alias `AGENTTEAMS_MANAGED_<ALIAS>_TOKEN` and `_CA` provide its bearer token and private trust root. |
-| `AGENTTEAMS_ENTERPRISE_MCP_ENABLED` | `false` | Mount/allow experimental MCP policy routes. |
-| `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED` | `false` | Mount/allow experimental cloud/VPC/remote-agent/image routes. |
-| `AGENTTEAMS_ENTERPRISE_AUTOSCALE_ENABLED` | `false` | Mount/allow experimental autoscale routes. |
+| `AGENTTEAMS_ENTERPRISE_MCP_ENABLED` | `false` | Mount/allow MCP tool-grant and enforced proxy routes. |
+| `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED` | `false` | Mount/allow cloud/VPC/remote-agent/image routes. |
+| `AGENTTEAMS_ENTERPRISE_AUTOSCALE_ENABLED` | `false` | Mount/allow autoscale policy and executor routes. |
 
 WeCom is enabled when credentials are complete, or when both
 `AGENTTEAMS_ENTERPRISE_MOCK=1` and `AGENTTEAMS_WECOM_MOCK=1` are set. Mock mode
@@ -99,18 +100,24 @@ Per-route authorization:
   `GET /wecom/callback`, `GET /wecom/mock/authorize` (mock mode only),
   `POST /wecom/exchange`.
 - Any authenticated caller (`ates_`, SA, Matrix): `GET /me`, `POST /logout`,
-  `POST /session/token`, `GET /endpoints` (filtered),
+  `POST /session/token`, `GET /organization` (admin full; scoped callers see
+  only their own member and department), `GET /resources` (admin full; scoped
+  callers see only accessible teams/workers), `GET /endpoints` (filtered),
+  `GET /mcp` (admin full; scoped callers see policies for visible workers),
   `POST /endpoints/{name}/v1/chat/completions` (including owning `atk_`),
+  `POST /mcp/{server}/mcp` (MCP proxy; workers use their own identity),
   `.../matrix/*` (enterprise session token required).
 - Administrator only (Controller admin or Human `permissionLevel == 1`):
-  `organization/*`, `resources`, `sessions*`, `endpoints` mutations, `mcp/*`
-  (experimental), `cloud/*` / `remote-agents/*` / `images/*` (experimental),
-  `autoscale/*` (experimental).
+  `organization/preview`, `organization/sync`, `sessions*` (list/revoke),
+  `endpoints` mutations, `mcp/*` grants/tool discovery,
+  `cloud/*` / `remote-agents/*` / `images/*` mutations, `autoscale/*`.
 
 Human permission levels follow the existing controller scale: `1` admin,
 `2` team-scoped, `3` worker-scoped. Enterprise sessions resolve their current
 level from the Human CR on every request, so org changes apply immediately to
-existing sessions.
+existing sessions. Every enterprise mutation (org sync, endpoint actions,
+session revocation, MCP grants, VPC/remote/image changes, autoscale changes)
+is recorded through the shared audit client (`/api/v1/audit`).
 
 ## 1. Enterprise login and directory sync
 
@@ -188,36 +195,50 @@ departments 总部(1) → 产品与研发(2) / 运营(3); users `wecom-admin`(de
 non-administrator member (falling back to a non-admin mock user, never the
 mock administrator). Users must be synced first before login.
 
-## 2. MCP tool-level authorization — Experimental (registry only)
+## 2. MCP tool-level authorization — Enforced proxy
 
-**Not enforced yet.** With `AGENTTEAMS_ENTERPRISE_MCP_ENABLED=1`:
+With `AGENTTEAMS_ENTERPRISE_MCP_ENABLED=1`:
 
 - `GET /mcp` -> `[{"server","worker","tools":["echo"],"revision":"..."}]`
-  (revoked policies keep `tools: []`).
+  (revoked policies keep `tools: []`). Scoped callers only see policies for
+  workers visible to them.
 - `GET /mcp/{server}/tools` -> `["echo","write"]` discovered from the shared
   MCP registry document `mcp-servers/<server>.json` via JSON-RPC
   `tools/list` over Streamable HTTP (JSON or SSE response, bounded pagination).
 - `PUT /mcp/{server}/{worker} {"revision","tools":[...]}` -> saves the grant.
   `tools: []` revokes. Unknown tools are rejected (400), stale `revision` is
   rejected (409). Responses are `{"server","worker","tools","revision"}`.
+  Administrator only, audited.
+- `POST /mcp/{server}/mcp` (or `POST /mcp/{server}/workers/{worker}/mcp`) is
+  the enforced execution proxy for MCP JSON-RPC requests. Authenticated as the
+  Worker itself (SA token, worker name must match) or a scoped caller/admin
+  naming a visible worker. `tools/call` is denied with HTTP 403 and JSON-RPC
+  error `-32003` unless the tool is present in that worker's grant for the
+  server; `tools/list` responses are filtered to the granted tool set; other
+  JSON-RPC methods pass through. Grants are default-deny.
 
-Known limitation: no gateway plugin, Worker MCP configuration or Controller
-proxy consults these policies; they are a preview registry only. Route is not
-mounted unless the flag is enabled.
+Workers must point their MCP server URL at the Controller proxy route for
+tool calls to be intercepted; a Worker that still calls the gateway's
+`/mcp-servers/<name>/mcp` endpoint directly bypasses the policy layer.
 
 Inbound agent authentication is enforced by the shared Bearer token chain
 (SA tokens, enterprise session tokens) plus Endpoint invocation keys for
 external callers.
 
-## 3. Sessions and autoscaling — Autoscale experimental
+## 3. Sessions and autoscaling
 
 Sessions:
 
-- `GET /sessions` -> `[{"id":"<32 hex>","kind":"browser|api","displayName","userId","issued","expires"}]`.
-- `DELETE /sessions/{id}` -> 204; revoking a browser session also revokes its
-  derived API tokens.
+- `GET /sessions` (administrator) -> `[{"id":"<32 hex>","kind":"browser|api","displayName","userId","issued","expires"}]`.
+- `DELETE /sessions/{id}` (administrator, audited) -> 204; revoking a browser
+  session also revokes its derived API tokens.
 - `POST /session/token` -> `{"token":"ates_...","expires":"RFC3339"}`; max
   30 minutes, bounded by the parent browser session lifetime.
+- With object storage configured, sessions, one-use tickets and login states
+  are persisted at `enterprise/sessions.json` with optimistic concurrency
+  (ETag conditional writes + bounded retries), so controller replicas share
+  login state. Without object storage the in-memory store is used (single
+  replica semantics).
 
 Autoscaling (requires `AGENTTEAMS_ENTERPRISE_AUTOSCALE_ENABLED=1`; otherwise
 routes are not mounted / handlers return 404):
@@ -237,20 +258,23 @@ routes are not mounted / handlers return 404):
     the cluster counter counts **all Worker CRs in the controller namespace**
     (not only enterprise-scaled replicas); without one (local embedded stack /
     tests) the deterministic local counter reports `desiredWorkers` immediately.
-  - **Observation only**: no code applies `desiredWorkers` to Worker
-    lifecycle; `POST /autoscale/evaluate` has no side effects. Autoscale is not
-    connected to `WakeForTask` or `AutoSleepController`.
-- `PUT /autoscale` -> updates the policy (validation 400 on invalid ranges).
-- `POST /autoscale/evaluate` -> returns the same computed status.
+- `PUT /autoscale` -> updates the policy (validation 400 on invalid ranges;
+  audited).
+- `POST /autoscale/evaluate` -> returns the computed status and, when the
+  policy is enabled, applies `desiredWorkers` through `Service.AutoscaleExecutor`.
+  The default Kubernetes executor manages locally managed Worker CRs in the
+  namespace (or only Worker CRs labelled
+  `agentteams.io/enterprise-autoscale=true` when any exist): it wakes Sleeping
+  Workers up to the target and puts excess unprotected Running Workers to
+  sleep. Workers with `agentteams.io/worker-api-domain` (published Worker API)
+  are never put to sleep. Response adds `applied: true` and `scaled: <count>`.
+  A background loop (`RunAutoscaleLoop`) reconciles at the policy
+  `scaleIntervalSeconds` cadence.
 
-Sessions, one-use tickets and login states are held in controller memory
-(single-replica semantics, matching the Dashboard session store); a
-multi-replica Controller deployment requires sticky sessions or will see
-random 401s after re-login.
+## 4. Cloud hosting and VPC — Configurable provider adapter
 
-## 4. Cloud hosting and VPC — Experimental (mock provider)
-
-Requires `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED=1`.
+Requires `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED=1`. Administrator only; mutations
+are audited.
 
 - `GET /cloud` -> `{"provider":"mock","region":"local","hosting":"managed","vpcs":[{"id","name","cidr","region","provider","status","createdAt"}]}`.
 - `POST /cloud/vpcs {"name","cidr","region"}` -> 201 VPC record (defaults
@@ -261,37 +285,37 @@ Requires `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED=1`.
 `Service.Cloud` is a `CloudProvider` interface (`Info`, `CreateVPC`,
 `DeleteVPC`, `Connectivity`) with a local `mockCloudProvider` default. Replacing
 the adapter replaces provisioning/connectivity behavior without changing the
-API contract or persisted state. The mock provider performs no real network
-provisioning and always reports `connected` / `latencyMs: 0`.
+API contract or persisted state. The default local provider performs no real
+cloud network provisioning and reports `connected` / `latencyMs: 0`; a real
+cloud provider adapter is a follow-up before production use.
 
 ## 5. Remote agents (keep original runtime)
 
-Requires `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED=1`. Metadata-only registration
-(no runtime is started or managed by this Controller).
+Requires `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED=1`. Administrator only; mutations
+are audited. Registered remote agents are callable as Endpoint deployment
+targets (the Controller forwards chat-completions to the configured endpoint
+URL with the bearer token).
 
 - `GET /remote-agents` -> `[{"name","runtime","endpoint","vpcId","keepRuntime":true,"status","registeredAt"}]`
   (credentials are never returned).
 - `POST /remote-agents {"name","runtime","endpoint","token","vpcId"}` -> 201.
   `name` matches `^[a-z0-9][a-z0-9-]{0,47}$`; `endpoint` must be http(s);
   `vpcId` must reference a registered VPC. Registers a `remote` deployment
-  target visible in `/resources` and `/endpoints`.
-- `DELETE /remote-agents/{name}` -> 204.
-
-Limitation: `RemoteAgent.Token` is persisted in the enterprise state document
-(plaintext, like Matrix passwords elsewhere in the storage layer); it is never
-echoed by GET. A secret-store migration is a follow-up.
+  target visible in `/resources` and `/endpoints`. The token is stored in the
+  secret store (`remoteAgent.tokenRef`), never in `state.json`.
+- `DELETE /remote-agents/{name}` -> 204 (also removes the stored secret).
 
 ## 6. Custom image hosting
 
-Requires `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED=1`. Metadata-only registration.
+Requires `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED=1`. Administrator only; mutations
+are audited. Registration records the image digest/endpoint and exposes it as
+a `managed` deployment target; the Controller does not build or launch image
+containers itself.
 
 - `GET /images` -> `[{"name","image","digest","endpoint","status","createdAt"}]`.
 - `POST /images {"name","image","digest","endpoint"}` -> 201; digest is read
   from `...@sha256:...` when omitted. Registers a `managed` deployment target.
 - `DELETE /images/{name}` -> 204.
-
-Limitation: registering an image does not build/run a container; it only
-records a deployment target that can be used by an Endpoint.
 
 ## 7. Release and Endpoint management
 
@@ -316,10 +340,11 @@ returned.
 - `POST /endpoints/{name}` with `{action, revision, ...}`:
   - `stage`: `{version, worker?, workerKey?, target?, note?}` stages a new
     version (target must be a registered remote/managed target; worker must
-    exist, have Worker API publication enabled, and requires `workerKey`).
-    The key is stored in `SecretStore` (separate `enterprise/secrets/` object
-    in production) and only a non-secret reference is kept in state. New
-    endpoints start with `maxConcurrent=8`.
+    exist, have Worker API publication enabled, and requires either `workerKey`
+    or a previously issued `atw_` key stored by the Worker API publication
+    flow). The key is stored in `SecretStore` (separate `enterprise/secrets/`
+    object in production) and only a non-secret reference is kept in state.
+    New endpoints start with `maxConcurrent=8`.
   - `publish`: `{version, revision}` requires the target to pass health
     preflight (a bounded-timeout probe of the target URL; unreachable hosts or
     5xx responses reject the publish with 400); sets `previous` to the prior
@@ -343,15 +368,17 @@ returned.
   deterministic mock completion for local development.
 
 Worker invocation adapter boundary: `Service.WorkerInvoker` is a replaceable
-interface `Invoke(ctx, worker, keyRef, body)`. The default `HTTPWorkerInvoker`
-resolves the Worker listener via the Controller's `WorkerEndpoint` hook and
-reads the key from `SecretStore`. It can be replaced by a gateway-routed
-adapter without changing the API or state format.
+interface `Invoke(ctx, worker, keyRef, body)`. The application wires the
+`GatewayWorkerInvoker`, which resolves the Worker's published domain
+(`agentteams.io/worker-api-domain`), reads the `atw_` invocation key from the
+secret store, and POSTs through the configured AI gateway with the Worker
+domain in the Host header — reusing the existing Higress route, key-auth
+consumer and gateway boundary. Deployments or tests may still inject a custom
+`WorkerInvoker` or `HTTPWorkerInvoker`.
 
-Known limitation: this does not reuse Higress callers/consumers (`atw_` keys)
-directly; the Worker still has to be published via the existing Worker API
-page (`agentteams.io/worker-api-domain`) and its invocation key supplied to
-the endpoint. Reusing the published `atw_` consumer end-to-end is a follow-up.
+Known limitation: existing Workers published before this change do not have
+their `atw_` key stored in the secret store. Rotate/replace their Worker API
+key once (or supply `workerKey` at stage) to enable automatic reuse.
 
 ## Persistence and deployment notes
 
@@ -365,8 +392,7 @@ the endpoint. Reusing the published `atw_` consumer end-to-end is a follow-up.
   2 s), so chat-completions and `atk_` authentication do not hit object storage
   per request; write paths still load under `stateMu`, save with optimistic
   concurrency and refresh the snapshot. Across replicas the snapshot can be up
-  to 2 s stale (e.g. key revocation), which matches the single-replica session
-  model.
+  to 2 s stale (e.g. key revocation).
 - `OSSStore` uses optimistic concurrency: `Load` records the document's ETag
   (reading the body with an ETag-bound range GET so the body and version cannot
   tear), and `Save` writes with a conditional PUT — `If-Match` with the loaded
@@ -376,9 +402,11 @@ the endpoint. Reusing the published `atw_` consumer end-to-end is a follow-up.
   the newer state; the caller must reload and retry. If the storage backend
   reports no ETag (or rejects conditional writes), `Save` fails closed instead
   of silently falling back to an unconditional overwrite.
-- Sessions, one-use tickets and login states live in controller memory and are
-  invalidated on restart (re-login required), matching the Dashboard session
-  model. Session revocation and `POST /logout` are transitive across chained
+- Sessions, one-use tickets and login states are persisted at
+  `enterprise/sessions.json` when object storage is configured (ETag conditional
+  writes with bounded conflict retries), so replicas share login state; without
+  object storage they live in controller memory and are invalidated on restart.
+  Session revocation and `POST /logout` are transitive across chained
   API-token derivations; the Matrix proxy re-validates the Human binding on
   every request so offboarded members lose access immediately.
 - **Document storage is a temporary model**: Departments/Members/Policies/
@@ -397,8 +425,9 @@ the endpoint. Reusing the published `atw_` consumer end-to-end is a follow-up.
   access or the default WeCom callback when `AGENTTEAMS_WECOM_REDIRECT_URL` is
   not set). Set `AGENTTEAMS_ENTERPRISE_DASHBOARD_URL` (or Helm
   `controller.enterprise.dashboardURL`) to the Dashboard base for SSO
-  redirects, and run a single Controller replica (or sticky sessions) due to
-  in-memory sessions. The local installer (website repo) does not ship
+  redirects. Shared object storage lets multiple Controller replicas share
+  sessions; without object storage run a single Controller replica (or sticky
+  sessions). The local installer (website repo) does not ship
   enterprise env templates yet; set the `AGENTTEAMS_*` variables directly.
 - Rollback: set `AGENTTEAMS_ENTERPRISE_ENABLED=0` (routes and authenticator are
   no longer mounted) and optionally remove the `enterprise/` storage prefix.
@@ -415,9 +444,11 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./internal/enterprise/ ./internal
 
 `internal/enterprise` covers organization preview/sync/offboarding (including
 `identitySource` and offboarding deactivation), WeCom login and ticket
-exchange, session issuance/revocation, endpoint staging/publishing/rollback/
-access/keys/chat invocation, Worker invocation adapter and key isolation, MCP
-tool discovery/grants, cloud provider adapter, remote agents, custom images,
-autoscale and state-cache concurrency. `internal/server/enterprise_handler_test.go`
+exchange, session issuance/revocation (including shared-storage replicas),
+endpoint staging/publishing/rollback/access/keys/chat invocation, Worker
+invocation via gateway `atw_` reuse, MCP tool discovery/grants/proxy
+enforcement, scoped permission filtering, audit events, cloud provider
+adapter, remote agents (secret-store credentials), custom images, autoscale
+execution and state-cache concurrency. `internal/server/enterprise_handler_test.go`
 verifies route mounting, middleware RBAC, `atk_` route restriction and
 key-authenticated chat invocation.
