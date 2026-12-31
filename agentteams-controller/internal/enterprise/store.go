@@ -2,15 +2,23 @@ package enterprise
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"sync"
 
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss"
 )
 
-const stateKey = "enterprise/state.json"
+const (
+	stateKey         = "enterprise/state.json"
+	maxStateDocSize  = 8 << 20
+	stateLoadRetries = 5
+)
 
 // Store persists the enterprise state document. Production uses object
 // storage (shared across controller replicas); tests use MemoryStore.
@@ -20,32 +28,110 @@ type Store interface {
 }
 
 // OSSStore keeps the single state document at enterprise/state.json.
+//
+// Load records the object's ETag on the returned State and Save writes it
+// with a conditional request bound to that ETag (If-Match, or If-None-Match
+// for the first write). A concurrent writer therefore surfaces as
+// oss.ErrPreconditionFailed, which is returned as a 409 conflict instead of
+// silently overwriting the newer state.
 type OSSStore struct {
 	OSS oss.StorageClient
 }
 
 func (s *OSSStore) Load(ctx context.Context) (*State, error) {
+	var lastErr error
+	for attempt := 0; attempt < stateLoadRetries; attempt++ {
+		meta, err := s.OSS.StatMeta(ctx, stateKey)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return newState(), nil
+			}
+			return nil, err
+		}
+		raw, err := s.readBound(ctx, meta.ETag)
+		if err != nil {
+			if errors.Is(err, oss.ErrPreconditionFailed) || errors.Is(err, os.ErrNotExist) {
+				lastErr = err
+				continue
+			}
+			return nil, err
+		}
+		state := newState()
+		if err := json.Unmarshal(raw, state); err != nil {
+			return nil, err
+		}
+		state.ensure()
+		state.etag = meta.ETag
+		state.persisted = true
+		return state, nil
+	}
+	return nil, errorf(http.StatusServiceUnavailable, "企业状态并发更新，请重试：%v", lastErr)
+}
+
+// readBound reads the state document only if its ETag is still etag, so a
+// write between StatMeta and the read cannot produce a stale body paired
+// with the newer version.
+func (s *OSSStore) readBound(ctx context.Context, etag string) ([]byte, error) {
+	if rr, ok := s.OSS.(oss.RangeReader); ok {
+		rc, err := rr.OpenRange(ctx, stateKey, 0, -1, etag)
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close()
+		raw, err := io.ReadAll(io.LimitReader(rc, maxStateDocSize))
+		if err != nil {
+			return nil, err
+		}
+		return raw, nil
+	}
 	raw, err := s.OSS.GetObject(ctx, stateKey)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return newState(), nil
-		}
 		return nil, err
 	}
-	state := newState()
-	if err := json.Unmarshal(raw, state); err != nil {
+	meta, err := s.OSS.StatMeta(ctx, stateKey)
+	if err != nil {
 		return nil, err
 	}
-	state.ensure()
-	return state, nil
+	if meta.ETag != etag {
+		return nil, oss.ErrPreconditionFailed
+	}
+	return raw, nil
 }
 
 func (s *OSSStore) Save(ctx context.Context, state *State) error {
+	if state == nil {
+		return errorf(http.StatusInternalServerError, "企业状态为空")
+	}
 	raw, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
-	return s.OSS.PutObject(ctx, stateKey, raw)
+	var perr error
+	if state.persisted {
+		if state.etag == "" {
+			return errorf(http.StatusInternalServerError, "企业状态存储未提供版本标识，无法安全并发更新")
+		}
+		perr = s.OSS.PutObjectIfMatch(ctx, stateKey, raw, state.etag)
+	} else {
+		perr = s.OSS.PutObjectIfAbsent(ctx, stateKey, raw)
+	}
+	if perr != nil {
+		switch {
+		case errors.Is(perr, oss.ErrPreconditionFailed):
+			return errorf(http.StatusConflict, "企业状态已被并发修改，请刷新后重试")
+		case errors.Is(perr, oss.ErrConditionalUnsupported):
+			return errorf(http.StatusInternalServerError, "企业状态存储不支持条件写入")
+		}
+		return perr
+	}
+	state.persisted = true
+	if meta, err := s.OSS.StatMeta(ctx, stateKey); err == nil {
+		state.etag = meta.ETag
+	} else {
+		sum := md5.Sum(raw)
+		state.etag = hex.EncodeToString(sum[:])
+	}
+	return nil
 }
 
 // MemoryStore keeps state in memory. Safe for tests and for a controller
@@ -65,6 +151,7 @@ func (s *MemoryStore) Load(_ context.Context) (*State, error) {
 		if err := json.Unmarshal(s.data, state); err != nil {
 			return nil, err
 		}
+		state.persisted = true
 	}
 	state.ensure()
 	return state, nil

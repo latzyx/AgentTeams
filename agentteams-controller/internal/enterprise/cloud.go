@@ -7,6 +7,9 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 var resourceNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
@@ -51,6 +54,81 @@ type AutoscaleStatus struct {
 	ActiveRequests int             `json:"activeRequests"`
 	Workers        int             `json:"workers"`
 	DesiredWorkers int             `json:"desiredWorkers"`
+}
+
+// AutoscaleMetrics is the in-flight load snapshot fed to a Scaler.
+type AutoscaleMetrics struct {
+	ActiveSessions int
+	ActiveRequests int
+}
+
+// Scaler is the adapter between the autoscale policy and the worker pool.
+// Workers reports the number of worker replicas currently backing enterprise
+// traffic; the value is surfaced as AutoscaleStatus.Workers.
+type Scaler interface {
+	Workers(ctx context.Context, policy AutoscalePolicy, metrics AutoscaleMetrics) (int, error)
+}
+
+// clusterScaler reports the real Worker resources present in the controller
+// namespace (Kubernetes deployment).
+type clusterScaler struct {
+	client    client.Client
+	namespace string
+}
+
+func (c clusterScaler) Workers(ctx context.Context, _ AutoscalePolicy, _ AutoscaleMetrics) (int, error) {
+	var workers v1beta1.WorkerList
+	if err := c.client.List(ctx, &workers, client.InNamespace(c.namespace)); err != nil {
+		return 0, err
+	}
+	return len(workers.Items), nil
+}
+
+// localScaler is the deterministic scaler for deployments without a
+// Kubernetes client (local embedded stack / tests). It reports the policy
+// target immediately (instant convergence), so Workers == DesiredWorkers.
+type localScaler struct{}
+
+func (localScaler) Workers(_ context.Context, policy AutoscalePolicy, metrics AutoscaleMetrics) (int, error) {
+	return desiredWorkers(policy, metrics), nil
+}
+
+// desiredWorkers computes the policy target replica count:
+// clamp(ceil(load / targetConcurrency), minWorkers, maxWorkers) when
+// autoscaling is enabled, otherwise minWorkers. load is the larger of live
+// sessions and in-flight endpoint requests so both traffic sources count.
+func desiredWorkers(policy AutoscalePolicy, metrics AutoscaleMetrics) int {
+	minWorkers := policy.MinWorkers
+	if minWorkers < 0 {
+		minWorkers = 0
+	}
+	maxWorkers := policy.MaxWorkers
+	if maxWorkers < minWorkers {
+		maxWorkers = minWorkers
+	}
+	desired := minWorkers
+	if policy.Enabled && policy.TargetConcurrency > 0 {
+		load := metrics.ActiveSessions
+		if metrics.ActiveRequests > load {
+			load = metrics.ActiveRequests
+		}
+		if load > 0 {
+			// Ceiling division written to stay overflow-safe for large
+			// targetConcurrency values.
+			needed := (load-1)/policy.TargetConcurrency + 1
+			if needed < minWorkers {
+				needed = minWorkers
+			}
+			if needed > maxWorkers {
+				needed = maxWorkers
+			}
+			desired = needed
+		}
+	}
+	if desired > maxWorkers {
+		desired = maxWorkers
+	}
+	return desired
 }
 
 // CloudInfo returns the cloud hosting and VPC view.
@@ -353,7 +431,7 @@ func (s *Service) GetAutoscale(ctx context.Context) (*AutoscaleStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.autoscaleStatus(ctx, state), nil
+	return s.autoscaleStatus(ctx, state)
 }
 
 // PutAutoscale updates the elasticity policy.
@@ -380,41 +458,38 @@ func (s *Service) PutAutoscale(ctx context.Context, policy AutoscalePolicy) (*Au
 	if err := s.store.Save(ctx, state); err != nil {
 		return nil, err
 	}
-	return s.autoscaleStatus(ctx, state), nil
+	return s.autoscaleStatus(ctx, state)
 }
 
-// EvaluateAutoscale computes the desired worker count for the current
-// session load (mock scaler adapter; real cloud adapters can plug in here).
+// EvaluateAutoscale computes the desired worker count for the current load
+// and reports the scaler's current worker count.
 func (s *Service) EvaluateAutoscale(ctx context.Context) (*AutoscaleStatus, error) {
 	state, err := s.store.Load(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return s.autoscaleStatus(ctx, state), nil
+	return s.autoscaleStatus(ctx, state)
 }
 
-func (s *Service) autoscaleStatus(ctx context.Context, state *State) *AutoscaleStatus {
+func (s *Service) autoscaleStatus(ctx context.Context, state *State) (*AutoscaleStatus, error) {
 	activeSessions := len(s.ListSessions())
-	// workers is a mock scaler placeholder (0) in the local adapter; desired
-	// workers is computed from active sessions and the policy.
-	workers := 0
+	activeRequests := int(s.activeRequests.Load())
 	policy := state.Autoscale
-	desired := policy.MinWorkers
-	if policy.Enabled && policy.TargetConcurrency > 0 && activeSessions > 0 {
-		needed := (activeSessions + policy.TargetConcurrency - 1) / policy.TargetConcurrency
-		desired = needed
-		if desired < policy.MinWorkers {
-			desired = policy.MinWorkers
+	metrics := AutoscaleMetrics{ActiveSessions: activeSessions, ActiveRequests: activeRequests}
+	desired := desiredWorkers(policy, metrics)
+	workers := desired
+	if s.Scaler != nil {
+		current, err := s.Scaler.Workers(ctx, policy, metrics)
+		if err != nil {
+			return nil, err
 		}
-		if desired > policy.MaxWorkers {
-			desired = policy.MaxWorkers
-		}
+		workers = current
 	}
 	return &AutoscaleStatus{
 		Policy:         policy,
 		ActiveSessions: activeSessions,
-		ActiveRequests: int(s.activeRequests.Load()),
+		ActiveRequests: activeRequests,
 		Workers:        workers,
 		DesiredWorkers: desired,
-	}
+	}, nil
 }

@@ -113,6 +113,11 @@ type Service struct {
 	// nil disables live worker forwarding.
 	WorkerEndpoint func(ctx context.Context, name string) (string, error)
 
+	// Scaler reports the current worker replica count for /autoscale. NewService
+	// installs the Kubernetes cluster scaler when a client is available and the
+	// deterministic local scaler otherwise; deployments may override it.
+	Scaler Scaler
+
 	mu          sync.Mutex          // guards in-memory sessions, tickets and login states
 	stateMu     sync.Mutex          // serializes state load/modify/save operations
 	sessions    map[string]*Session // token -> session
@@ -126,6 +131,10 @@ func NewService(cfg Config, store Store, k8s client.Client, namespace, controlle
 	if store == nil {
 		store = NewMemoryStore()
 	}
+	var scaler Scaler = localScaler{}
+	if k8s != nil {
+		scaler = clusterScaler{client: k8s, namespace: namespace}
+	}
 	return &Service{
 		cfg:            cfg,
 		store:          store,
@@ -138,6 +147,7 @@ func NewService(cfg Config, store Store, k8s client.Client, namespace, controlle
 		byID:           map[string]*Session{},
 		tickets:        map[string]*loginTicket{},
 		loginStates:    map[string]time.Time{},
+		Scaler:         scaler,
 	}
 }
 
@@ -321,19 +331,29 @@ func (s *Service) ListSessions() []SessionView {
 	return out
 }
 
-// RevokeSession removes a session and any API tokens derived from it.
+// RevokeSession removes a session and any API tokens derived from it
+// (transitively across chained derivations).
 func (s *Service) RevokeSession(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cleanupLocked(time.Now())
-	sess := s.byID[id]
-	if sess == nil {
+	return s.revokeSessionLocked(id)
+}
+
+// revokeSessionLocked removes id and every session whose ParentID chain
+// leads back to it. Caller holds s.mu.
+func (s *Service) revokeSessionLocked(id string) bool {
+	if s.byID[id] == nil {
 		return false
 	}
 	removed := map[string]bool{id: true}
-	for _, candidate := range s.sessions {
-		if candidate.ParentID == id {
-			removed[candidate.ID] = true
+	for changed := true; changed; {
+		changed = false
+		for _, candidate := range s.sessions {
+			if candidate.ParentID != "" && removed[candidate.ParentID] && !removed[candidate.ID] {
+				removed[candidate.ID] = true
+				changed = true
+			}
 		}
 	}
 	for token, candidate := range s.sessions {
@@ -354,20 +374,7 @@ func (s *Service) Logout(rawToken string) bool {
 	if sess == nil {
 		return false
 	}
-	id := sess.ID
-	removed := map[string]bool{id: true}
-	for _, candidate := range s.sessions {
-		if candidate.ParentID == id {
-			removed[candidate.ID] = true
-		}
-	}
-	for token, candidate := range s.sessions {
-		if removed[candidate.ID] {
-			delete(s.sessions, token)
-			delete(s.byID, candidate.ID)
-		}
-	}
-	return true
+	return s.revokeSessionLocked(sess.ID)
 }
 
 // ---------- Authentication ----------
@@ -493,6 +500,20 @@ func (s *Service) revokeSessionsForUser(userName string) {
 
 // SessionForToken exposes the internal session for the matrix proxy.
 func (s *Service) SessionForToken(token string) *Session { return s.sessionByToken(token) }
+
+// MatrixSession resolves a live enterprise session for the Matrix proxy and
+// re-checks its Human binding, so offboarded or removed members lose proxy
+// access immediately just like Authenticate.
+func (s *Service) MatrixSession(ctx context.Context, token string) (*Session, error) {
+	sess := s.sessionByToken(token)
+	if sess == nil {
+		return nil, errors.New("企业会话无效或已失效")
+	}
+	if _, err := s.identityForSession(ctx, sess); err != nil {
+		return nil, err
+	}
+	return sess, nil
+}
 
 // ---------- WeCom login ----------
 

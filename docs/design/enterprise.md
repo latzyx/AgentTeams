@@ -15,7 +15,8 @@ Dashboard implementation (`agentteams-dashboard`).
 | 7 | Production release + Endpoint management | `/endpoints`, `/endpoints/{name}`, OpenAI-compatible `/endpoints/{name}/v1/chat/completions` |
 
 All responses are JSON. Errors are `{"error":"<message>"}` with an appropriate
-HTTP status (400/401/403/404/409/429/502/503).
+HTTP status (400/401/403/404/409/429/502/503). Request bodies must be a single
+JSON value; trailing data after the first object is rejected with 400.
 
 ## Authentication
 
@@ -143,13 +144,25 @@ external callers.
   derived API tokens.
 - `POST /session/token` -> `{"token":"ates_...","expires":"RFC3339"}`; max
   30 minutes, bounded by the parent browser session lifetime.
-- `GET /autoscale` -> `{"policy":{"enabled","minWorkers","maxWorkers","targetConcurrency","scaleIntervalSeconds"},"activeSessions","activeRequests","workers","desiredWorkers"}`
-  (`activeRequests` is the live in-flight chat-completions count per
-  controller instance; `workers` is a mock scaler placeholder and stays 0 in
-  the local adapter).
+- `GET /autoscale` -> `{"policy":{"enabled","minWorkers","maxWorkers","targetConcurrency","scaleIntervalSeconds"},"activeSessions","activeRequests","workers","desiredWorkers"}`.
+  Semantics:
+  - `activeSessions` is the live enterprise session count on this controller
+    instance (browser sessions plus derived API tokens).
+  - `activeRequests` is the live in-flight chat-completions count admitted by
+    the endpoint concurrency gates on this controller instance.
+  - `desiredWorkers` is the deterministic policy target:
+    `clamp(ceil(load / targetConcurrency), minWorkers, maxWorkers)` when
+    `enabled` and `load > 0`, otherwise `minWorkers`, where
+    `load = max(activeSessions, activeRequests)`.
+  - `workers` is the current replica count reported by the scaler adapter
+    (`Service.Scaler`). With a Kubernetes client the cluster scaler counts
+    the Worker custom resources in the controller namespace; without one
+    (local embedded stack / tests) the deterministic local scaler reports
+    `desiredWorkers` immediately (`workers == desiredWorkers`). Deployments
+    can replace the adapter without changing the API contract.
 - `PUT /autoscale` -> updates the policy (validation 400 on invalid ranges).
-- `POST /autoscale/evaluate` -> re-evaluates desired replicas (mock scaler
-  adapter; desired = clamp(ceil(activeSessions / targetConcurrency), min, max)).
+- `POST /autoscale/evaluate` -> returns the same computed status (re-evaluates
+  `desiredWorkers` and queries the scaler for `workers`; no side effects).
   Sessions are held in controller memory (single-replica semantics, matching
   the Dashboard session store).
 
@@ -232,8 +245,20 @@ Write-only fields (`workerKey`, key hashes) are never returned.
 - Enterprise state is persisted as one JSON document at `enterprise/state.json`
   in object storage (`OSSStore`), using the same storage as the controller.
   When no object storage is configured (tests/local) an in-memory store is used.
+- `OSSStore` uses optimistic concurrency: `Load` records the document's ETag
+  (reading the body with an ETag-bound range GET so the body and version cannot
+  tear), and `Save` writes with a conditional PUT — `If-Match` with the loaded
+  ETag, or `If-None-Match` for the initial creation. A concurrent write from
+  another controller replica makes the precondition fail, which is returned as
+  HTTP 409 (`{"error":"企业状态已被并发修改，请刷新后重试"}`) without overwriting
+  the newer state; the caller must reload and retry. If the storage backend
+  reports no ETag (or rejects conditional writes), `Save` fails closed instead
+  of silently falling back to an unconditional overwrite.
 - Sessions, one-use tickets and login states live in controller memory and are
   invalidated on restart (re-login required), matching the Dashboard session model.
+  Session revocation and `POST /logout` are transitive across chained API-token
+  derivations; the Matrix proxy re-validates the Human binding on every request
+  so offboarded members lose access immediately.
 - Register the controller API under `/api/v1` at the gateway/reverse proxy; the
   Dashboard calls `/api/v1/enterprise/...` for login and `/api/v1/enterprise` via
   its authenticated proxy.

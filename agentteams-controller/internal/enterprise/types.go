@@ -163,6 +163,15 @@ type State struct {
 	RemoteAgents []RemoteAgent        `json:"remoteAgents,omitempty"`
 	Images       []CustomImage        `json:"images,omitempty"`
 	Autoscale    AutoscalePolicy      `json:"autoscale"`
+
+	// etag is the object-storage version the state was loaded from (empty
+	// when the document did not exist yet). Save uses it for conditional
+	// writes; it is never serialized into the document.
+	etag string
+	// persisted reports whether the document existed in storage at load
+	// time. Save creates a missing document with an If-None-Match write so
+	// two replicas cannot both initialize state.
+	persisted bool
 }
 
 // Resources is the GET /resources payload used by the dashboard forms.

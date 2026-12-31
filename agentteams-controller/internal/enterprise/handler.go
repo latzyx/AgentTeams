@@ -50,6 +50,11 @@ func decodeJSON(r *http.Request, dst any, limit int64) error {
 	if err := dec.Decode(dst); err != nil {
 		return errorf(http.StatusBadRequest, "请求格式无效")
 	}
+	// Reject trailing data after the first JSON value instead of silently
+	// ignoring it (e.g. two concatenated objects).
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errorf(http.StatusBadRequest, "请求格式无效")
+	}
 	return nil
 }
 
@@ -228,9 +233,9 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 // WeCom-authenticated dashboard sessions. Without a Matrix token it answers an
 // offline mock state so the dashboard can still render.
 func (h *Handler) MatrixProxy(w http.ResponseWriter, r *http.Request) {
-	sess := h.svc.SessionForToken(bearer(r))
-	if sess == nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or missing enterprise token"})
+	sess, err := h.svc.MatrixSession(r.Context(), bearer(r))
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "企业会话无效或已失效"})
 		return
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1/enterprise/matrix")
@@ -251,7 +256,7 @@ func (h *Handler) MatrixProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, body)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "matrix upstream invalid"})
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Matrix 上游地址无效"})
 		return
 	}
 	req.Header.Set("Authorization", "Bearer "+sess.MatrixToken)
@@ -260,7 +265,7 @@ func (h *Handler) MatrixProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := h.svc.httpClient.Do(req)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "matrix upstream unavailable"})
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Matrix 上游服务不可用"})
 		return
 	}
 	defer resp.Body.Close()
