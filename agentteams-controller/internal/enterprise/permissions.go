@@ -21,6 +21,64 @@ type CallerScope struct {
 	Workers      map[string]bool
 	DepartmentID int
 	Member       *Member
+
+	// ShareTeams is the union used for enterprise agent sharing decisions:
+	// the caller's existing team scope plus teams whose CR lists the caller
+	// as an admin or human member.
+	ShareTeams map[string]bool
+	// SharedWorkerPerm / SharedManagedPerm map an agent name to the highest
+	// permission across shares granted to ShareTeams. Team maps record the
+	// team to attribute usage to (deterministic when several teams match).
+	SharedWorkerPerm  map[string]string
+	SharedWorkerTeam  map[string]string
+	SharedManagedPerm map[string]string
+	SharedManagedTeam map[string]string
+}
+
+func shareRank(permission string) int {
+	switch permission {
+	case SharePermissionUse:
+		return 2
+	case SharePermissionRead:
+		return 1
+	}
+	return 0
+}
+
+func mergeShareGrant(perms, teams map[string]string, share AgentShare) {
+	name := share.AgentName
+	cur := perms[name]
+	rank := shareRank(share.Permission)
+	switch {
+	case rank > shareRank(cur):
+		perms[name] = share.Permission
+		teams[name] = share.Team
+	case rank == shareRank(cur) && rank > 0:
+		if existing, ok := teams[name]; !ok || existing == "" || share.Team < existing {
+			teams[name] = share.Team
+		}
+	}
+}
+
+func humanInTeam(caller *authpkg.CallerIdentity, team v1beta1.Team) bool {
+	if caller == nil || (caller.Username == "" && caller.MatrixUserID == "") {
+		return false
+	}
+	match := func(name, matrixID string) bool {
+		if name != "" && name == caller.Username {
+			return true
+		}
+		return matrixID != "" && caller.MatrixUserID != "" && matrixID == caller.MatrixUserID
+	}
+	if admin := team.Spec.Admin; admin != nil && match(admin.Name, admin.MatrixUserID) {
+		return true
+	}
+	for _, member := range team.Spec.HumanMembers {
+		if match(member.Name, member.MatrixUserID) {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveCallerScope(ctx context.Context, caller *authpkg.CallerIdentity) CallerScope {
@@ -54,7 +112,8 @@ func resolveCallerScope(ctx context.Context, caller *authpkg.CallerIdentity) Cal
 }
 
 // resolveScope resolves the caller scope and binds the synced member record
-// (primary department, WeCom rule-derived teams/workers) when present.
+// (primary department, WeCom rule-derived teams/workers) when present. It
+// also resolves the additive enterprise agent team-sharing overlay.
 func (s *Service) resolveScope(ctx context.Context, caller *authpkg.CallerIdentity) CallerScope {
 	scope := resolveCallerScope(ctx, caller)
 	if caller == nil || scope.Admin {
@@ -87,6 +146,40 @@ func (s *Service) resolveScope(ctx context.Context, caller *authpkg.CallerIdenti
 			break
 		}
 	}
+	scope.ShareTeams = map[string]bool{}
+	for t := range scope.Teams {
+		scope.ShareTeams[t] = true
+	}
+	scope.SharedWorkerPerm = map[string]string{}
+	scope.SharedWorkerTeam = map[string]string{}
+	scope.SharedManagedPerm = map[string]string{}
+	scope.SharedManagedTeam = map[string]string{}
+	if len(state.AgentShares) == 0 {
+		return scope
+	}
+	// Team CR human membership also makes a caller a member for sharing
+	// (for example an L3 worker-scoped Human who belongs to a team room).
+	if s.client != nil {
+		var teams v1beta1.TeamList
+		if err := s.client.List(ctx, &teams, client.InNamespace(s.namespace)); err == nil {
+			for _, team := range teams.Items {
+				if humanInTeam(caller, team) {
+					scope.ShareTeams[team.Name] = true
+				}
+			}
+		}
+	}
+	for _, share := range state.AgentShares {
+		if !scope.ShareTeams[share.Team] {
+			continue
+		}
+		switch share.AgentKind {
+		case AgentKindWorker:
+			mergeShareGrant(scope.SharedWorkerPerm, scope.SharedWorkerTeam, share)
+		case AgentKindManaged:
+			mergeShareGrant(scope.SharedManagedPerm, scope.SharedManagedTeam, share)
+		}
+	}
 	return scope
 }
 
@@ -99,11 +192,11 @@ func sortedKeys(set map[string]bool) []string {
 	return out
 }
 
-// workerVisible reports whether a worker falls inside the caller's enterprise
-// scope. Administrators see all workers; L3 sees explicitly assigned workers;
-// L2 sees workers belonging to their accessible teams (resolved from Team CRs
-// and Worker labels).
-func (s *Service) workerVisible(ctx context.Context, scope CallerScope, worker string) bool {
+// workerExistingVisible reports whether a worker falls inside the caller's
+// pre-existing enterprise scope. Administrators see all workers; L3 sees
+// explicitly assigned workers; L2 sees workers belonging to their accessible
+// teams (resolved from Team CRs and Worker labels).
+func (s *Service) workerExistingVisible(ctx context.Context, scope CallerScope, worker string) bool {
 	if scope.Admin {
 		return true
 	}
@@ -137,6 +230,39 @@ func (s *Service) workerVisible(ctx context.Context, scope CallerScope, worker s
 		}
 	}
 	return false
+}
+
+// workerVisible reports whether a worker is readable by the caller: existing
+// scope (accessibleWorkers / accessibleTeams / Team membership) union an
+// enterprise agent share granted to one of the caller's teams. Share grants
+// never narrow the existing scope.
+func (s *Service) workerVisible(ctx context.Context, scope CallerScope, worker string) bool {
+	if scope.Admin {
+		return true
+	}
+	if worker == "" {
+		return false
+	}
+	if s.workerExistingVisible(ctx, scope, worker) {
+		return true
+	}
+	return shareRank(scope.SharedWorkerPerm[worker]) > 0
+}
+
+// workerUsable reports whether the caller may execute against a worker via
+// the shared-agent overlay. Existing access keeps its original behaviour;
+// share-derived access additionally requires the "use" permission.
+func (s *Service) workerUsable(ctx context.Context, scope CallerScope, worker string) bool {
+	if scope.Admin {
+		return true
+	}
+	if worker == "" {
+		return false
+	}
+	if s.workerExistingVisible(ctx, scope, worker) {
+		return true
+	}
+	return scope.SharedWorkerPerm[worker] == SharePermissionUse
 }
 
 // OrganizationFor returns the organization view bounded by the caller's
@@ -189,6 +315,7 @@ func (s *Service) ResourcesFor(ctx context.Context, caller *authpkg.CallerIdenti
 		MCPServers:          []string{},
 		WeCom:               full.WeCom,
 		SyncIntervalSeconds: full.SyncIntervalSeconds,
+		SharedAgents:        []SharedAgentResource{},
 	}
 	for _, team := range full.Teams {
 		if scope.Teams[team] {
@@ -197,10 +324,79 @@ func (s *Service) ResourcesFor(ctx context.Context, caller *authpkg.CallerIdenti
 	}
 	for _, worker := range full.Workers {
 		if s.workerVisible(ctx, scope, worker.Name) {
-			out.Workers = append(out.Workers, worker)
+			entry := worker
+			if perm := scope.SharedWorkerPerm[worker.Name]; perm != "" {
+				entry.Shared = true
+				entry.Permission = perm
+			}
+			out.Workers = append(out.Workers, entry)
 		}
 	}
+	// Managed agents shared with the caller's teams are visible as
+	// deployment targets (read or use).
+	for name, perm := range scope.SharedManagedPerm {
+		if perm == "" {
+			continue
+		}
+		if kind, ok := full.DeployTargets[name]; ok && kind == AgentKindManaged {
+			out.DeployTargets[name] = kind
+			out.Targets[name] = kind
+		}
+	}
+	if state, err := s.cachedState(ctx); err == nil && state != nil {
+		out.SharedAgents = sharedAgentResources(state, scope.ShareTeams)
+	}
 	return out, nil
+}
+
+// sharedAgentResources groups matching agent shares by agent, keeping the
+// highest permission and the sorted set of teams that grant it. When teams is
+// nil every share is included (administrator view).
+func sharedAgentResources(state *State, teams map[string]bool) []SharedAgentResource {
+	if state == nil {
+		return []SharedAgentResource{}
+	}
+	type aggregate struct {
+		permission string
+		teams      map[string]bool
+	}
+	byAgent := map[string]*aggregate{}
+	keyOrder := map[string][2]string{}
+	for _, share := range state.AgentShares {
+		if teams != nil && !teams[share.Team] {
+			continue
+		}
+		key := share.AgentKind + "/" + share.AgentName
+		agg := byAgent[key]
+		if agg == nil {
+			agg = &aggregate{teams: map[string]bool{}}
+			byAgent[key] = agg
+			keyOrder[key] = [2]string{share.AgentKind, share.AgentName}
+		}
+		if shareRank(share.Permission) > shareRank(agg.permission) {
+			agg.permission = share.Permission
+		}
+		if share.Team != "" {
+			agg.teams[share.Team] = true
+		}
+	}
+	out := make([]SharedAgentResource, 0, len(byAgent))
+	keys := make([]string, 0, len(byAgent))
+	for key := range byAgent {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		agg := byAgent[key]
+		parts := keyOrder[key]
+		out = append(out, SharedAgentResource{
+			AgentKind:  parts[0],
+			AgentName:  parts[1],
+			Permission: agg.permission,
+			Teams:      sortedKeys(agg.teams),
+		})
+	}
+	return out
 }
 
 // MCPPoliciesFor returns MCP tool policies visible to the caller. Writes stay

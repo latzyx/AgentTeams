@@ -185,6 +185,39 @@ curl -fsS https://agents.example.org/api/v1/enterprise/endpoints/support/v1/chat
 2. 在「MCP 工具授权」选择服务、Worker 和具体工具。Controller 读取上游实时报出的工具，写入名为 `ent-<服务名>` 的受管绑定。上游凭据留在 Controller。修改 Worker Spec 后，关联该 Worker 的旧发布版本需要重新核对并创建新版本。
 3. 代理同时过滤 `tools/list` 和 `tools/call`。撤销时先关闭调用权限，再清理绑定。若 Worker 更新冲突，刷新并重新操作。已存在的其他直连 MCP 服务仍受各自策略控制，接入时应一起检查并移除不需要的旁路授权。原有人工审批要求继续生效。
 
+## 企业智能体团队共享
+
+管理员（L1）可以把一个企业智能体共享给一个或多个团队，让团队成员在原有 `accessibleTeams` / `accessibleWorkers` 与企微部门规则之外获得增量访问。可共享对象为已有 Worker（`agentKind=worker`）或托管 Agent（`agentKind=managed`，即托管镜像或登记的托管部署目标）。共享不削弱原有权限，也不会让原范围内的用户降级。
+
+| 权限 | 效果 |
+|---|---|
+| `read` | 团队在资源列表和共享智能体列表中可见该智能体，可读取其 MCP 工具授权策略，但不能调用。 |
+| `use` | 包含 `read`，并可调用以该智能体为生产版本的已上线 Endpoint，或通过 MCP 代理调用共享 Worker（仍需工具授权），同时可在可用服务列表中看到相关 Endpoint。 |
+
+- 共享产生的用量归集到借用团队：共享 Endpoint 调用按 `Endpoint → Team → Org` 继承并执行最严规则，使用事件带团队归属；共享 MCP 工具调用按 `Worker → Team → Org` 记账。
+- 写入共享、修改权限、取消共享均为管理员操作并写入审计（`enterprise_agent_share_create/update/delete`）。L2/L3 只读，且只能看到本团队或被分配 Worker 的共享记录；查询非本人团队返回 403。
+- 修改和删除必须携带最新 `revision`，并发冲突返回 409；重复创建同一共享返回 409；团队或智能体不存在时创建失败（团队 400、智能体 404）。
+
+```bash
+# 共享给团队，permission 取 read 或 use
+curl -fsS -X POST "$BASE/agent-shares" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"agentKind":"worker","agentName":"support","team":"sales","permission":"use"}'
+
+# 查询某智能体被哪些团队共享；查询某团队的共享智能体
+curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/agent-shares/worker/support"
+curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/teams/sales/agents"
+
+# 调整权限或取消共享（revision 取自创建/上次更新的返回）
+curl -fsS -X PUT "$BASE/agent-shares/worker/support/sales" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"permission":"read","revision":"SHARE_REVISION"}'
+curl -fsS -X DELETE "$BASE/agent-shares/worker/support/sales?revision=SHARE_REVISION" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+Dashboard 对接用的完整字段、权限矩阵和错误码见 `docs/design/enterprise.md` 第 8 节。
+
 ## 管理 API 与排障
 
 下表路径相对于 `/api/v1/enterprise`。管理员脚本使用既有 Controller 管理员 Bearer 令牌。写操作使用 JSON。客户端遇到 409 时应重新读取并核对变化。
@@ -199,6 +232,9 @@ curl -fsS https://agents.example.org/api/v1/enterprise/endpoints/support/v1/chat
 | `GET /endpoints` | 管理员可见版本和密钥元数据，普通成员仅可见获授权的在线服务 |
 | `POST /endpoints/{name}` | `action` 取 `stage`、`publish`、`rollback`、`disable`、`access`、`worker-key`、`key-create` 或 `key-revoke`。首次创建外需携带最新 `revision` |
 | `GET /mcp`、`GET /mcp/{server}/tools`、`PUT /mcp/{server}/{worker}` | 策略、发现工具和保存 `{"revision":"…","tools":["read"]}`。空工具列表撤销授权 |
+| `GET /agent-shares`、`POST /agent-shares` | 查看可见共享记录（L2/L3 仅本团队/本人范围）；管理员创建共享 |
+| `GET /agent-shares/{kind}/{name}`、`GET /teams/{team}/agents` | 查询某智能体被哪些团队共享、某团队的共享智能体列表 |
+| `PUT /agent-shares/{kind}/{name}/{team}`、`DELETE /agent-shares/{kind}/{name}/{team}?revision=…` | 管理员修改权限或取消共享，需携带当前 `revision` |
 
 以首次发布 `support` 为例，以下三个请求分别创建候选版本、发布和授权。使用上一个成功响应里的 `revision` 替换占位符，并把示例部门编号改成 `GET /organization` 里实际的主部门编号。请求发往 `POST /endpoints/support`。
 
@@ -214,6 +250,6 @@ curl -fsS https://agents.example.org/api/v1/enterprise/endpoints/support/v1/chat
 {"action":"access","departments":[2],"maxConcurrent":8,"revision":"PUBLISH_REVISION"}
 ```
 
-排查时先查看 Controller 审计中的 `wecom_login_denied`、`organization_sync_blocked`、`organization_sync_partial`、`endpoint_*` 和 `mcp_*`。同步失败先检查企微可见范围、可信 IP、应用 Secret 及 Matrix AppService 状态。登录回来提示请求无效时，检查回调源、HTTPS、Cookie、代理访问路径和系统时间。
+排查时先查看 Controller 审计中的 `wecom_login_denied`、`organization_sync_blocked`、`organization_sync_partial`、`endpoint_*`、`mcp_*` 和 `enterprise_agent_share_*`。同步失败先检查企微可见范围、可信 IP、应用 Secret 及 Matrix AppService 状态。登录回来提示请求无效时，检查回调源、HTTPS、Cookie、代理访问路径和系统时间。
 
 企业状态保存在本实例命名空间内带 `agentteams.io/enterprise-record` 标签的 Secret 和 Human 资源中。系统调用密钥和会话令牌仅保存摘要，供 Controller 访问上游的 Worker 凭据需要可恢复保存。限制 Secret 读取权限，配置[静态加密](https://kubernetes.io/docs/concepts/configuration/secret/)并保护备份。关闭 `enterprise.enabled` 会停用入口和定时同步，保留已有记录与 Human。需要撤销权限时，应先下线服务、吊销密钥、撤销绑定与用户授权，再关闭功能。

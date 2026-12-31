@@ -562,6 +562,7 @@ func (s *Service) Resources(ctx context.Context) (*Resources, error) {
 	if err != nil {
 		return nil, err
 	}
+	out.SharedAgents = sharedAgentResources(state, nil)
 	for _, agent := range state.RemoteAgents {
 		if _, exists := out.DeployTargets[agent.Name]; !exists {
 			out.Targets[agent.Name] = "remote"

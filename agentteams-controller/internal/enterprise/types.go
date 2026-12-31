@@ -165,6 +165,7 @@ type State struct {
 	RemoteAgents []RemoteAgent        `json:"remoteAgents,omitempty"`
 	Images       []CustomImage        `json:"images,omitempty"`
 	Autoscale    AutoscalePolicy      `json:"autoscale"`
+	AgentShares  []AgentShare         `json:"agentShares,omitempty"`
 
 	// etag is the object-storage version the state was loaded from (empty
 	// when the document did not exist yet). Save uses it for conditional
@@ -176,6 +177,38 @@ type State struct {
 	persisted bool
 }
 
+// Agent sharing kinds and permissions. Enterprise agents can be shared with
+// one or more teams; sharing is additive to the existing accessibleTeams /
+// accessibleWorkers and WeCom rule scopes.
+const (
+	AgentKindWorker  = "worker"
+	AgentKindManaged = "managed"
+
+	SharePermissionRead = "read"
+	SharePermissionUse  = "use"
+)
+
+// AgentShare grants one team visibility (read) or usage (use) of an
+// enterprise agent (Worker or managed Agent). Every share carries its own
+// optimistic-concurrency revision.
+type AgentShare struct {
+	AgentKind  string `json:"agentKind"`
+	AgentName  string `json:"agentName"`
+	Team       string `json:"team"`
+	Permission string `json:"permission"`
+	Revision   string `json:"revision"`
+	CreatedAt  string `json:"createdAt,omitempty"`
+	UpdatedAt  string `json:"updatedAt,omitempty"`
+}
+
+// SharedAgentResource is one effective shared agent in GET /resources.
+type SharedAgentResource struct {
+	AgentKind  string   `json:"agentKind"`
+	AgentName  string   `json:"agentName"`
+	Permission string   `json:"permission"`
+	Teams      []string `json:"teams"`
+}
+
 // Resources is the GET /resources payload used by the dashboard forms.
 type Resources struct {
 	Teams   []string          `json:"teams"`
@@ -184,16 +217,19 @@ type Resources struct {
 	// DeployTargets holds only remote/managed deployment targets and
 	// MCPServers lists MCP server names separately, avoiding the implicit
 	// mixed-name contract of Targets (kept for dashboard compatibility).
-	DeployTargets       map[string]string `json:"deployTargets"`
-	MCPServers          []string          `json:"mcpServers"`
-	WeCom               bool              `json:"wecom"`
-	SyncIntervalSeconds int               `json:"syncIntervalSeconds"`
+	DeployTargets       map[string]string     `json:"deployTargets"`
+	MCPServers          []string              `json:"mcpServers"`
+	WeCom               bool                  `json:"wecom"`
+	SyncIntervalSeconds int                   `json:"syncIntervalSeconds"`
+	SharedAgents        []SharedAgentResource `json:"sharedAgents"`
 }
 
 // WorkerResource is one worker row in /resources.
 type WorkerResource struct {
-	Name      string `json:"name"`
-	Published bool   `json:"published"`
+	Name       string `json:"name"`
+	Published  bool   `json:"published"`
+	Shared     bool   `json:"shared,omitempty"`
+	Permission string `json:"permission,omitempty"`
 }
 
 // SessionView is the GET /sessions row.

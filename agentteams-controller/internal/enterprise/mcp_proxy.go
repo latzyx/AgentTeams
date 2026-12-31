@@ -12,6 +12,7 @@ import (
 	"time"
 
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
 )
 
 // MCPProxy executes JSON-RPC MCP requests on behalf of a Worker and enforces
@@ -24,6 +25,7 @@ func (s *Service) MCPProxy(ctx context.Context, caller *authpkg.CallerIdentity, 
 		return nil, http.StatusUnauthorized, errorf(http.StatusUnauthorized, "需要身份认证")
 	}
 	worker = strings.TrimSpace(worker)
+	sharedTeam := ""
 	switch caller.Role {
 	case authpkg.RoleWorker:
 		if worker == "" {
@@ -44,6 +46,13 @@ func (s *Service) MCPProxy(ctx context.Context, caller *authpkg.CallerIdentity, 
 			scope := s.resolveScope(ctx, caller)
 			if !s.workerVisible(ctx, scope, worker) {
 				return nil, http.StatusForbidden, errorf(http.StatusForbidden, "无权操作该 Agent 的工具授权")
+			}
+			existing := s.workerExistingVisible(ctx, scope, worker)
+			if !existing {
+				if !s.workerUsable(ctx, scope, worker) {
+					return nil, http.StatusForbidden, errorf(http.StatusForbidden, "共享权限为只读，无法执行该 Agent 的工具调用")
+				}
+				sharedTeam = scope.SharedWorkerTeam[worker]
 			}
 		}
 	}
@@ -83,6 +92,47 @@ func (s *Service) MCPProxy(ctx context.Context, caller *authpkg.CallerIdentity, 
 		if !allowed[tool] {
 			return mcpDeniedResponse(rpc.ID, "工具 "+tool+" 未被授权给 Agent "+worker), http.StatusForbidden, nil
 		}
+	}
+	// Shared-agent usage: a team member executing tools through a team share
+	// is metered on the Worker subject with the borrowing team attached, so
+	// the quota chain Worker -> Team -> Org applies its strictest rule.
+	if sharedTeam != "" && rpc.Method == "tools/call" && s.Quota != nil && s.Quota.Enabled() {
+		lease, exceeded, qerr := s.Quota.Acquire(ctx, quota.AcquireRequest{
+			Subject:   quota.Subject{Kind: quota.KindWorker, Name: worker},
+			Team:      sharedTeam,
+			Dimension: quota.DimToolCalls,
+			Quantity:  1,
+			Source:    "control-plane",
+			Ref:       "mcp:" + server + ":" + worker,
+			Actor:     callerName(caller),
+			Role:      callerRole(caller),
+			TTL:       time.Minute,
+		})
+		if qerr != nil {
+			return nil, http.StatusServiceUnavailable, errorf(http.StatusServiceUnavailable, "配额服务暂不可用，请稍后重试")
+		}
+		if exceeded != nil && exceeded.Hard {
+			status := http.StatusTooManyRequests
+			if exceeded.Overage == quota.OverageBlock || exceeded.Overage == quota.OverageDegrade {
+				status = http.StatusConflict
+			}
+			return nil, status, exceeded
+		}
+		if lease != nil {
+			defer func() { _ = lease.Release(context.Background()) }()
+		}
+		respBody, setCookie, err := s.forwardMCP(ctx, entry, body)
+		if err != nil {
+			return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "MCP 服务调用失败：%v", err)
+		}
+		if lease != nil {
+			if err := lease.Commit(ctx); err != nil {
+				return nil, http.StatusServiceUnavailable, errorf(http.StatusServiceUnavailable, "配额记录失败")
+			}
+			lease = nil
+		}
+		_ = setCookie
+		return respBody, http.StatusOK, nil
 	}
 	respBody, setCookie, err := s.forwardMCP(ctx, entry, body)
 	if err != nil {

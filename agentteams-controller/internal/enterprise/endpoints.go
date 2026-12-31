@@ -82,6 +82,7 @@ func (s *Service) ListEndpoints(ctx context.Context, caller *authpkg.CallerIdent
 			}
 		}
 	}
+	scope := s.resolveScope(ctx, caller)
 	names := make([]string, 0, len(state.Endpoints))
 	for name := range state.Endpoints {
 		names = append(names, name)
@@ -94,7 +95,20 @@ func (s *Service) ListEndpoints(ctx context.Context, caller *authpkg.CallerIdent
 			continue
 		}
 		if !admin {
-			if departmentID == 0 || !ep.Enabled || !containsInt(ep.Departments, departmentID) {
+			allowed := departmentID != 0 && ep.Enabled && containsInt(ep.Departments, departmentID)
+			// Additive enterprise agent team sharing: members of a team
+			// granted "use" on the agent behind the active release can see
+			// the service in their endpoint list.
+			if !allowed && ep.Enabled {
+				if version, ok := findVersion(ep, ep.Active); ok {
+					if version.Worker != "" && scope.SharedWorkerPerm[version.Worker] == SharePermissionUse {
+						allowed = true
+					} else if version.Target != "" && scope.SharedManagedPerm[version.Target] == SharePermissionUse && s.managedAgentExists(state, version.Target) {
+						allowed = true
+					}
+				}
+			}
+			if !allowed {
 				continue
 			}
 		}
@@ -606,11 +620,82 @@ func (s *Service) acquireEndpointSlot(name string, limit int) (func(), bool) {
 
 // ChatCompletions serves POST /endpoints/{name}/v1/chat/completions.
 func (s *Service) ChatCompletions(ctx context.Context, name string, body []byte, caller *authpkg.CallerIdentity) (out []byte, outStatus int, outErr error) {
+	if caller == nil {
+		return nil, http.StatusUnauthorized, errorf(http.StatusUnauthorized, "需要身份认证")
+	}
+	if !json.Valid(body) {
+		return nil, http.StatusBadRequest, errorf(http.StatusBadRequest, "请求体不是有效 JSON")
+	}
+	state, err := s.cachedState(ctx)
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	ep := state.Endpoints[name]
+	if ep == nil {
+		return nil, http.StatusNotFound, errorf(http.StatusNotFound, "Endpoint 不存在")
+	}
+	admin := isAdminCaller(caller)
+	authorized := false
+	// borrowedTeam is set when authorization comes only from an enterprise
+	// agent share granted to one of the caller's teams. Shared usage is then
+	// metered against that team (quota chain Endpoint -> Team -> Org).
+	borrowedTeam := ""
+	if caller.Role == RoleEndpointKey {
+		if caller.EndpointName != "" && caller.EndpointName != name {
+			return nil, http.StatusForbidden, errorf(http.StatusForbidden, "Endpoint 调用密钥不属于该服务")
+		}
+		for _, key := range ep.Keys {
+			if key.ID == caller.Username {
+				authorized = true
+				break
+			}
+		}
+	} else if admin {
+		authorized = true
+	} else {
+		for _, m := range state.Members {
+			if m.Human == caller.Username && m.Active && containsInt(ep.Departments, m.DepartmentID) {
+				authorized = true
+				break
+			}
+		}
+		if !authorized {
+			// Additive overlay: a team member may call an enabled service
+			// whose active release targets an enterprise agent shared with
+			// their team with "use" permission.
+			if version, ok := findVersion(ep, ep.Active); ok {
+				scope := s.resolveScope(ctx, caller)
+				if version.Worker != "" {
+					if perm, team := scope.SharedWorkerPerm[version.Worker], scope.SharedWorkerTeam[version.Worker]; perm == SharePermissionUse && team != "" {
+						authorized = true
+						borrowedTeam = team
+					}
+				} else if version.Target != "" {
+					if perm, team := scope.SharedManagedPerm[version.Target], scope.SharedManagedTeam[version.Target]; perm == SharePermissionUse && team != "" && s.managedAgentExists(state, version.Target) {
+						authorized = true
+						borrowedTeam = team
+					}
+				}
+			}
+		}
+	}
+	if !authorized {
+		return nil, http.StatusForbidden, errorf(http.StatusForbidden, "无权访问该服务")
+	}
+	if !ep.Enabled {
+		return nil, http.StatusServiceUnavailable, errorf(http.StatusServiceUnavailable, "服务已下线")
+	}
+	version, ok := findVersion(ep, ep.Active)
+	if !ok {
+		return nil, http.StatusServiceUnavailable, errorf(http.StatusServiceUnavailable, "服务尚未发布")
+	}
+
 	// Endpoint invocation quota: concurrency reservation + invocation metering.
 	if s.Quota != nil && s.Quota.Enabled() {
 		subject := quota.Subject{Kind: quota.KindEndpoint, Name: name}
 		lease, exceeded, qerr := s.Quota.Acquire(ctx, quota.AcquireRequest{
 			Subject:   subject,
+			Team:      borrowedTeam,
 			Dimension: quota.DimEndpointRequests,
 			Quantity:  1,
 			Source:    "control-plane",
@@ -636,6 +721,7 @@ func (s *Service) ChatCompletions(ctx context.Context, name string, body []byte,
 			if outErr == nil && outStatus >= 200 && outStatus < 300 {
 				_, _, _ = s.Quota.Record(context.Background(), quota.RecordRequest{
 					Subject:   subject,
+					Team:      borrowedTeam,
 					Dimension: quota.DimEndpointInvocations,
 					Quantity:  1,
 					Source:    "control-plane",
@@ -646,53 +732,8 @@ func (s *Service) ChatCompletions(ctx context.Context, name string, body []byte,
 			}
 		}()
 	}
-	if caller == nil {
-		return nil, http.StatusUnauthorized, errorf(http.StatusUnauthorized, "需要身份认证")
-	}
-	if !json.Valid(body) {
-		return nil, http.StatusBadRequest, errorf(http.StatusBadRequest, "请求体不是有效 JSON")
-	}
-	state, err := s.cachedState(ctx)
-	if err != nil {
-		return nil, http.StatusInternalServerError, err
-	}
-	ep := state.Endpoints[name]
-	if ep == nil {
-		return nil, http.StatusNotFound, errorf(http.StatusNotFound, "Endpoint 不存在")
-	}
-	admin := isAdminCaller(caller)
-	authorized := false
-	if caller.Role == RoleEndpointKey {
-		if caller.EndpointName != "" && caller.EndpointName != name {
-			return nil, http.StatusForbidden, errorf(http.StatusForbidden, "Endpoint 调用密钥不属于该服务")
-		}
-		for _, key := range ep.Keys {
-			if key.ID == caller.Username {
-				authorized = true
-				break
-			}
-		}
-	} else if admin {
-		authorized = true
-	} else {
-		for _, m := range state.Members {
-			if m.Human == caller.Username && m.Active && containsInt(ep.Departments, m.DepartmentID) {
-				authorized = true
-				break
-			}
-		}
-	}
-	if !authorized {
-		return nil, http.StatusForbidden, errorf(http.StatusForbidden, "无权访问该服务")
-	}
-	if !ep.Enabled {
-		return nil, http.StatusServiceUnavailable, errorf(http.StatusServiceUnavailable, "服务已下线")
-	}
-	version, ok := findVersion(ep, ep.Active)
+
 	maxConcurrent := ep.MaxConcurrent
-	if !ok {
-		return nil, http.StatusServiceUnavailable, errorf(http.StatusServiceUnavailable, "服务尚未发布")
-	}
 	release, acquired := s.acquireEndpointSlot(name, maxConcurrent)
 	if !acquired {
 		return nil, http.StatusTooManyRequests, errorf(http.StatusTooManyRequests, "并发请求已达上限")

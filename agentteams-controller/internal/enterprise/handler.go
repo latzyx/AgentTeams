@@ -432,6 +432,108 @@ func (h *Handler) Resources(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+// ---------- Enterprise agent team sharing ----------
+
+func (h *Handler) AgentShares(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.requireCaller(w, r)
+	if !ok {
+		return
+	}
+	list, err := h.svc.ListAgentShares(r.Context(), caller)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (h *Handler) AgentSharesForAgent(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.requireCaller(w, r)
+	if !ok {
+		return
+	}
+	list, err := h.svc.SharesForAgent(r.Context(), caller, r.PathValue("kind"), r.PathValue("name"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (h *Handler) TeamSharedAgents(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.requireCaller(w, r)
+	if !ok {
+		return
+	}
+	list, err := h.svc.SharedAgentsForTeam(r.Context(), caller, r.PathValue("team"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (h *Handler) CreateAgentShare(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		AgentKind  string `json:"agentKind"`
+		AgentName  string `json:"agentName"`
+		Team       string `json:"team"`
+		Permission string `json:"permission"`
+	}
+	if err := decodeJSON(r, &body, 8<<10); err != nil {
+		writeErr(w, err)
+		return
+	}
+	share, err := h.svc.CreateAgentShare(r.Context(), body.AgentKind, body.AgentName, body.Team, body.Permission)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	h.svc.RecordAudit(r.Context(), caller, "enterprise_agent_share_create", share.AgentKind+"/"+share.AgentName, "team="+share.Team+" permission="+share.Permission)
+	writeJSON(w, http.StatusCreated, share)
+}
+
+func (h *Handler) UpdateAgentShare(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Permission string `json:"permission"`
+		Revision   string `json:"revision"`
+	}
+	if err := decodeJSON(r, &body, 8<<10); err != nil {
+		writeErr(w, err)
+		return
+	}
+	kind, name, team := r.PathValue("kind"), r.PathValue("name"), r.PathValue("team")
+	share, err := h.svc.UpdateAgentShare(r.Context(), kind, name, team, body.Permission, body.Revision)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	h.svc.RecordAudit(r.Context(), caller, "enterprise_agent_share_update", share.AgentKind+"/"+share.AgentName, "team="+share.Team+" permission="+share.Permission)
+	writeJSON(w, http.StatusOK, share)
+}
+
+func (h *Handler) DeleteAgentShare(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	kind, name, team := r.PathValue("kind"), r.PathValue("name"), r.PathValue("team")
+	if err := h.svc.DeleteAgentShare(r.Context(), kind, name, team, r.URL.Query().Get("revision")); err != nil {
+		writeErr(w, err)
+		return
+	}
+	h.svc.RecordAudit(r.Context(), caller, "enterprise_agent_share_delete", kind+"/"+name, "team="+team)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // ---------- Sessions ----------
 
 func (h *Handler) Sessions(w http.ResponseWriter, r *http.Request) {

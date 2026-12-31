@@ -829,6 +829,13 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 		mux.Handle("POST /api/v1/enterprise/organization/preview", enterpriseRoute(false, http.HandlerFunc(ent.OrganizationPreview)))
 		mux.Handle("POST /api/v1/enterprise/organization/sync", enterpriseRoute(false, http.HandlerFunc(ent.OrganizationSync)))
 		mux.Handle("GET /api/v1/enterprise/resources", enterpriseRoute(false, http.HandlerFunc(ent.Resources)))
+		// Enterprise agent team sharing.
+		mux.Handle("GET /api/v1/enterprise/agent-shares", enterpriseRoute(false, http.HandlerFunc(ent.AgentShares)))
+		mux.Handle("POST /api/v1/enterprise/agent-shares", enterpriseRoute(false, http.HandlerFunc(ent.CreateAgentShare)))
+		mux.Handle("GET /api/v1/enterprise/agent-shares/{kind}/{name}", enterpriseRoute(false, http.HandlerFunc(ent.AgentSharesForAgent)))
+		mux.Handle("PUT /api/v1/enterprise/agent-shares/{kind}/{name}/{team}", enterpriseRoute(false, http.HandlerFunc(ent.UpdateAgentShare)))
+		mux.Handle("DELETE /api/v1/enterprise/agent-shares/{kind}/{name}/{team}", enterpriseRoute(false, http.HandlerFunc(ent.DeleteAgentShare)))
+		mux.Handle("GET /api/v1/enterprise/teams/{team}/agents", enterpriseRoute(false, http.HandlerFunc(ent.TeamSharedAgents)))
 		// Session management.
 		mux.Handle("GET /api/v1/enterprise/sessions", enterpriseRoute(false, http.HandlerFunc(ent.Sessions)))
 		mux.Handle("DELETE /api/v1/enterprise/sessions/{id}", enterpriseRoute(false, http.HandlerFunc(ent.DeleteSession)))

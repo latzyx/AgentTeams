@@ -211,6 +211,9 @@ func (s *State) ensure() {
 	if s.Images == nil {
 		s.Images = []CustomImage{}
 	}
+	if s.AgentShares == nil {
+		s.AgentShares = []AgentShare{}
+	}
 	if s.Autoscale.MaxWorkers == 0 && s.Autoscale.MinWorkers == 0 && s.Autoscale.TargetConcurrency == 0 && s.Autoscale.ScaleIntervalSeconds == 0 {
 		s.Autoscale = AutoscalePolicy{MinWorkers: 1, MaxWorkers: 4, TargetConcurrency: 4, ScaleIntervalSeconds: 60}
 	}

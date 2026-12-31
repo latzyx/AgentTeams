@@ -24,6 +24,7 @@ installer still relies on container environment variables (see Deployment notes)
 | Autoscaling policy / status | Implemented (Worker executor) | Flag `AGENTTEAMS_ENTERPRISE_AUTOSCALE_ENABLED`. Computes the desired replica count and applies it to managed Worker CRs (waking Sleeping workers / sleeping excess unprotected Running workers) on `POST /autoscale/evaluate` and via the background reconcile loop. Published Workers are never forced to sleep. |
 | Cloud hosting + enterprise VPC | Configurable adapter; local provider only | Flag `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED`. `Service.Cloud` is a replaceable `CloudProvider` adapter; the default local provider records attachments and reports connectivity without provisioning real cloud network resources. A real cloud provider adapter is required before production use. |
 | Remote agents / custom images | Implemented remote forwarding; image hosting registry-only | Flag `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED`. Remote agents are callable as Endpoint targets and their bearer token is stored in the secret store (not `state.json`). Custom images are validated registration records exposed as managed deployment targets; building/running image containers is not implemented in the controller. |
+| Enterprise agent team sharing (`agent-shares`) | Implemented (Workers and managed Agents) | Administrator-managed shares grant a team `read` or `use` access to a Worker or managed Agent. Shares are additive to `accessibleTeams`/`accessibleWorkers` and WeCom rule scopes (union, never narrowing). Shared usage is attributed to the borrowing team in the quota hierarchy. |
 
 All responses are JSON. Errors are `{"error":"<message>"}` with an appropriate
 HTTP status (400/401/403/404/409/429/502/503). Request bodies must be a single
@@ -102,14 +103,20 @@ Per-route authorization:
 - Any authenticated caller (`ates_`, SA, Matrix): `GET /me`, `POST /logout`,
   `POST /session/token`, `GET /organization` (admin full; scoped callers see
   only their own member and department), `GET /resources` (admin full; scoped
-  callers see only accessible teams/workers), `GET /endpoints` (filtered),
+  callers see only accessible teams/workers plus shared Agents),
+  `GET /agent-shares` (admin full; scoped callers filtered to their team/own
+  scope), `GET /agent-shares/{kind}/{name}` (filtered),
+  `GET /teams/{team}/agents` (admin any team; scoped callers own teams only),
+  `GET /endpoints` (filtered, including services backed by a shared Agent the
+  caller's team can use),
   `GET /mcp` (admin full; scoped callers see policies for visible workers),
   `POST /endpoints/{name}/v1/chat/completions` (including owning `atk_`),
   `POST /mcp/{server}/mcp` (MCP proxy; workers use their own identity),
   `.../matrix/*` (enterprise session token required).
 - Administrator only (Controller admin or Human `permissionLevel == 1`):
   `organization/preview`, `organization/sync`, `sessions*` (list/revoke),
-  `endpoints` mutations, `mcp/*` grants/tool discovery,
+  `agent-shares` create/update/delete, `endpoints` mutations,
+  `mcp/*` grants/tool discovery,
   `cloud/*` / `remote-agents/*` / `images/*` mutations, `autoscale/*`.
 
 Human permission levels follow the existing controller scale: `1` admin,
@@ -380,6 +387,119 @@ Known limitation: existing Workers published before this change do not have
 their `atw_` key stored in the secret store. Rotate/replace their Worker API
 key once (or supply `workerKey` at stage) to enable automatic reuse.
 
+## 8. Enterprise agent team sharing
+
+An administrator (L1) can share an enterprise Agent — an existing Worker
+(`agentKind: "worker"`) or a managed Agent (`agentKind: "managed"`, from
+`AGENTTEAMS_ENTERPRISE_MANAGED_AGENTS` or a registered custom image) — with
+one or more Teams. Shares live in the enterprise state document
+(`enterprise/state.json`, field `agentShares`) and are independent of
+`accessibleTeams`, `accessibleWorkers` and WeCom department rules.
+
+### Permission model
+
+| Permission | Meaning |
+|------------|---------|
+| `read` | The team can see the Agent in `GET /resources` (Workers / `deployTargets` / `sharedAgents`) and read its MCP policy rows (`GET /mcp`). It cannot invoke the Agent. |
+| `use` | Everything `read` grants, plus: call an enabled Endpoint whose active release targets the shared Agent, call the MCP tool proxy for a shared Worker (subject to its tool grants), and see that Endpoint in `GET /endpoints`. |
+
+Overlay rules (additive union, never narrowing):
+
+- Effective worker/MCP visibility is `existing scope` (`accessibleWorkers`, accessible
+  teams, Team `workerMembers` / Worker `agentteams.io/team` label) **union**
+  shares granted to the caller's teams. Existing access keeps its previous
+  semantics and is not downgraded by a `read` share.
+- A caller's sharing teams are their existing team scope (`accessibleTeams` /
+  synced member teams) plus teams whose Team CR lists the caller in
+  `spec.admin` or `spec.humanMembers` (matched by Human CR name or
+  MatrixUserID). This lets an L3 Human who belongs to a team benefit from that
+  team's shares without changing its existing `accessibleWorkers` scope.
+- Administrator, WeCom department rules, `accessibleTeams`/`accessibleWorkers`
+  and Endpoint `departments` ACLs all keep working unchanged. A caller
+  authorized by a department ACL is not charged to a team; a caller authorized
+  only through a shared Agent is charged to the team of the `use` share
+  (deterministically the lexicographically first matching team when several
+  apply).
+- `use` is required for execution. A `read` share cannot invoke an Endpoint or
+  the MCP proxy.
+
+### Quota attribution
+
+Usage created through a shared Agent is attributed to the borrowing team so
+the existing strictest-wins hierarchy applies:
+
+- Shared Endpoint chat completions keep the Endpoint subject and set `team` to
+  the borrowing team. The quota chain is `[Endpoint/<name>, Team/<team>, Org]`
+  for `concurrency.endpointRequests` and `usage.endpointInvocations`; usage
+  events carry `team=<team>`, and the strictest rule among Endpoint, Team and
+  Org applies.
+- Shared MCP `tools/call` execution meters `usage.toolCalls` with subject
+  `Worker/<worker>` and `team=<team>`, so the chain is
+  `[Worker/<worker>, Team/<team>, Org]`.
+
+### API contract
+
+All paths are relative to `/api/v1/enterprise`. Responses are JSON; errors
+use the shared `{"error":"<message>"}` shape (quota errors add the unified
+`quota_exceeded` fields).
+
+Share object:
+
+```json
+{
+  "agentKind": "worker",
+  "agentName": "w1",
+  "team": "sales",
+  "permission": "use",
+  "revision": "share-1a2b3c4d5e6f",
+  "createdAt": "2027-01-01T08:00:00Z",
+  "updatedAt": "2027-01-01T08:10:00Z"
+}
+```
+
+- `GET /agent-shares` -> `[AgentShare]`. Administrators see all shares; L2/L3
+  see only shares whose team is in their team scope, or shares of a Worker in
+  their `accessibleWorkers` (own scope). Read-only for L2/L3.
+- `POST /agent-shares` (administrator, audited) body
+  `{"agentKind":"worker|managed","agentName":"<name>","team":"<team>","permission":"read|use"}`
+  -> `201 AgentShare`.
+- `GET /agent-shares/{kind}/{name}` -> `[AgentShare]` for that Agent, filtered
+  to the caller's readable scope. Invalid `kind`/`name` -> 400.
+- `PUT /agent-shares/{kind}/{name}/{team}` (administrator, audited) body
+  `{"permission":"read|use","revision":"<share revision>"}` -> `200 AgentShare`
+  with a new `revision`.
+- `DELETE /agent-shares/{kind}/{name}/{team}?revision=<share revision>`
+  (administrator, audited) -> `204`.
+- `GET /teams/{team}/agents` -> `[AgentShare]` shared with one team.
+  Administrators may query any valid team name; scoped callers only teams
+  they belong to (otherwise 403).
+
+Validation and conflicts:
+
+- `agentKind` must be `worker` or `managed`; `agentName`/`team` must be valid
+  DNS-label style names (`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`);
+  `permission` must be `read` or `use`; invalid input returns 400.
+- The Team CR and the Agent must exist: missing team -> 400, missing
+  Worker/managed Agent -> 404. Without a Kubernetes client, Worker/Team checks
+  return 503.
+- Creating a duplicate `(agentKind, agentName, team)` share returns 409.
+- Update/delete require the current `revision`: missing revision -> 400, stale
+  revision (including concurrent modification by another replica) -> 409,
+  missing share -> 404. State saves keep the existing ETag conditional-write
+  semantics.
+
+`GET /resources` additions (backward compatible): each `WorkerResource` gains
+optional `shared`/`permission` fields when the Worker is shared with the
+caller's team; scoped `deployTargets`/`targets` include managed Agents shared
+with the caller's teams; `sharedAgents` lists effective shared Agents as
+`[{"agentKind","agentName","permission","teams":[...]}]` (admin view contains
+all shares, scoped view only the caller's teams).
+
+Audit actions: `enterprise_agent_share_create`,
+`enterprise_agent_share_update`, `enterprise_agent_share_delete` with target
+`<agentKind>/<agentName>` and detail `team=<team> permission=<permission>`.
+Audit failures never block the mutation, matching other enterprise actions.
+
 ## Persistence and deployment notes
 
 - Enterprise state is persisted as one JSON document at `enterprise/state.json`
@@ -449,6 +569,9 @@ endpoint staging/publishing/rollback/access/keys/chat invocation, Worker
 invocation via gateway `atw_` reuse, MCP tool discovery/grants/proxy
 enforcement, scoped permission filtering, audit events, cloud provider
 adapter, remote agents (secret-store credentials), custom images, autoscale
-execution and state-cache concurrency. `internal/server/enterprise_handler_test.go`
-verifies route mounting, middleware RBAC, `atk_` route restriction and
-key-authenticated chat invocation.
+execution, state-cache concurrency, and enterprise agent team sharing (CRUD
+validation, scoped share reads, additive resource/endpoint/MCP visibility,
+and team-attributed quota usage). `internal/server/enterprise_handler_test.go`
+and `internal/server/agent_share_handler_test.go` verify route mounting,
+middleware RBAC, `atk_` route restriction, key-authenticated chat invocation,
+and the agent-share HTTP contract with audit.
