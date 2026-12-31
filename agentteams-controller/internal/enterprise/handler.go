@@ -134,15 +134,40 @@ func (h *Handler) WeComMockAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	user := strings.TrimSpace(r.URL.Query().Get("user"))
 	if user == "" {
-		if mock, ok := h.svc.dir.(*MockDirectory); ok {
-			users, _ := mock.Users(r.Context())
-			if len(users) > 0 {
-				user = users[0].UserID
-			}
-		}
+		user = h.defaultMockUser(r)
+	}
+	if user == "" {
+		http.Redirect(w, r, h.svc.FailRedirect(), http.StatusFound)
+		return
 	}
 	code := "mock:" + user
 	http.Redirect(w, r, "/api/v1/enterprise/wecom/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(state), http.StatusFound)
+}
+
+// defaultMockUser chooses the default mock login identity: a synced active
+// non-administrator member, never the mock administrator.
+func (h *Handler) defaultMockUser(r *http.Request) string {
+	mock, ok := h.svc.dir.(*MockDirectory)
+	if !ok {
+		return ""
+	}
+	users, _ := mock.Users(r.Context())
+	state, _ := h.svc.cachedState(r.Context())
+	if state != nil {
+		for _, u := range users {
+			for _, m := range state.Members {
+				if m.UserID == u.UserID && m.Active && m.PermissionLevel != 1 {
+					return u.UserID
+				}
+			}
+		}
+	}
+	for _, u := range users {
+		if u.UserID != "wecom-admin" {
+			return u.UserID
+		}
+	}
+	return ""
 }
 
 func (h *Handler) WeComCallback(w http.ResponseWriter, r *http.Request) {
@@ -165,7 +190,7 @@ func (h *Handler) WeComCallback(w http.ResponseWriter, r *http.Request) {
 		Name:     "__Host-at-wecom-ticket",
 		Value:    ticket,
 		Path:     "/",
-		MaxAge:   refreshCookie,
+		MaxAge:   ticketCookieMaxAge,
 		Secure:   true,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
@@ -230,9 +255,14 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 }
 
 // MatrixProxy exposes the Matrix CS API under /api/v1/enterprise/matrix for
-// WeCom-authenticated dashboard sessions. Without a Matrix token it answers an
-// offline mock state so the dashboard can still render.
+// WeCom-authenticated dashboard sessions. Only Matrix client/media paths are
+// forwarded. Without a Matrix token it answers the offline mock only in
+// explicit mock mode; production returns an error instead of fake data.
 func (h *Handler) MatrixProxy(w http.ResponseWriter, r *http.Request) {
+	if caller := authpkg.CallerFromContext(r.Context()); caller != nil && caller.Role == RoleEndpointKey {
+		writeErr(w, errorf(http.StatusForbidden, "Endpoint 调用密钥不可访问 Matrix 代理"))
+		return
+	}
 	sess, err := h.svc.MatrixSession(r.Context(), bearer(r))
 	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "企业会话无效或已失效"})
@@ -242,7 +272,15 @@ func (h *Handler) MatrixProxy(w http.ResponseWriter, r *http.Request) {
 	if path == "" {
 		path = "/"
 	}
+	if !allowedMatrixProxyPath(path) {
+		writeErr(w, errorf(http.StatusNotFound, "不支持的 Matrix 路径"))
+		return
+	}
 	if sess.MatrixToken == "" {
+		if !h.svc.Config().MockMode {
+			writeErr(w, errorf(http.StatusBadGateway, "Matrix 会话令牌不可用"))
+			return
+		}
 		writeJSON(w, http.StatusOK, mockMatrixResponse(path, sess.MatrixUserID))
 		return
 	}
@@ -275,6 +313,15 @@ func (h *Handler) MatrixProxy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, 4<<20))
+}
+
+func allowedMatrixProxyPath(path string) bool {
+	if !strings.HasPrefix(path, "/") || strings.Contains(path, "..") {
+		return false
+	}
+	return strings.HasPrefix(path, "/_matrix/client/") ||
+		strings.HasPrefix(path, "/_matrix/media/") ||
+		strings.HasPrefix(path, "/_matrix/client/versions")
 }
 
 func mockMatrixResponse(path, userID string) any {
@@ -450,9 +497,20 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
+func (h *Handler) requireFeature(w http.ResponseWriter, enabled bool, name string) bool {
+	if !enabled {
+		writeErr(w, errorf(http.StatusNotFound, "%s 未启用", name))
+		return false
+	}
+	return true
+}
+
 // ---------- MCP tool grants ----------
 
 func (h *Handler) MCPPolicies(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().MCPEnabled, "MCP 工具策略") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
@@ -465,6 +523,9 @@ func (h *Handler) MCPPolicies(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) MCPTools(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().MCPEnabled, "MCP 工具策略") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
@@ -477,6 +538,9 @@ func (h *Handler) MCPTools(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) MCPGrant(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().MCPEnabled, "MCP 工具策略") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
@@ -499,6 +563,9 @@ func (h *Handler) MCPGrant(w http.ResponseWriter, r *http.Request) {
 // ---------- Cloud hosting, VPC, remote agents, custom images ----------
 
 func (h *Handler) Cloud(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
@@ -511,6 +578,9 @@ func (h *Handler) Cloud(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) CreateVPC(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
@@ -528,6 +598,9 @@ func (h *Handler) CreateVPC(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) DeleteVPC(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
@@ -539,6 +612,9 @@ func (h *Handler) DeleteVPC(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) VPCConnectivity(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
@@ -551,6 +627,9 @@ func (h *Handler) VPCConnectivity(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) RemoteAgents(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
@@ -563,6 +642,9 @@ func (h *Handler) RemoteAgents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) RegisterRemoteAgent(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
@@ -580,6 +662,9 @@ func (h *Handler) RegisterRemoteAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) DeleteRemoteAgent(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
@@ -591,6 +676,9 @@ func (h *Handler) DeleteRemoteAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) Images(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
@@ -603,6 +691,9 @@ func (h *Handler) Images(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) RegisterImage(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
@@ -620,6 +711,9 @@ func (h *Handler) RegisterImage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) DeleteImage(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().CloudEnabled, "云托管与 VPC") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
@@ -633,6 +727,9 @@ func (h *Handler) DeleteImage(w http.ResponseWriter, r *http.Request) {
 // ---------- Autoscale ----------
 
 func (h *Handler) Autoscale(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().AutoscaleEnabled, "弹性伸缩") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
@@ -645,6 +742,9 @@ func (h *Handler) Autoscale(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) PutAutoscale(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().AutoscaleEnabled, "弹性伸缩") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
@@ -662,6 +762,9 @@ func (h *Handler) PutAutoscale(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) EvaluateAutoscale(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFeature(w, h.svc.Config().AutoscaleEnabled, "弹性伸缩") {
+		return
+	}
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}

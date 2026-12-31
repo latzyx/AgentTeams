@@ -62,21 +62,23 @@ type AutoscaleMetrics struct {
 	ActiveRequests int
 }
 
-// Scaler is the adapter between the autoscale policy and the worker pool.
-// Workers reports the number of worker replicas currently backing enterprise
-// traffic; the value is surfaced as AutoscaleStatus.Workers.
-type Scaler interface {
+// WorkerCounter reports the number of worker replicas currently backing
+// enterprise traffic for the /autoscale status. It is observation-only and
+// does not execute scaling; Deployments can replace the adapter without
+// changing the API contract.
+type WorkerCounter interface {
 	Workers(ctx context.Context, policy AutoscalePolicy, metrics AutoscaleMetrics) (int, error)
 }
 
-// clusterScaler reports the real Worker resources present in the controller
-// namespace (Kubernetes deployment).
-type clusterScaler struct {
+// clusterWorkerCounter reports the real Worker resources present in the
+// controller namespace (Kubernetes deployment). Note that this counts every
+// Worker CR in the namespace, not only enterprise-scaled replicas.
+type clusterWorkerCounter struct {
 	client    client.Client
 	namespace string
 }
 
-func (c clusterScaler) Workers(ctx context.Context, _ AutoscalePolicy, _ AutoscaleMetrics) (int, error) {
+func (c clusterWorkerCounter) Workers(ctx context.Context, _ AutoscalePolicy, _ AutoscaleMetrics) (int, error) {
 	var workers v1beta1.WorkerList
 	if err := c.client.List(ctx, &workers, client.InNamespace(c.namespace)); err != nil {
 		return 0, err
@@ -84,14 +86,62 @@ func (c clusterScaler) Workers(ctx context.Context, _ AutoscalePolicy, _ Autosca
 	return len(workers.Items), nil
 }
 
-// localScaler is the deterministic scaler for deployments without a
+// localWorkerCounter is the deterministic counter for deployments without a
 // Kubernetes client (local embedded stack / tests). It reports the policy
 // target immediately (instant convergence), so Workers == DesiredWorkers.
-type localScaler struct{}
+type localWorkerCounter struct{}
 
-func (localScaler) Workers(_ context.Context, policy AutoscalePolicy, metrics AutoscaleMetrics) (int, error) {
+func (localWorkerCounter) Workers(_ context.Context, policy AutoscalePolicy, metrics AutoscaleMetrics) (int, error) {
 	return desiredWorkers(policy, metrics), nil
 }
+
+// CloudProvider is the adapter boundary for cloud hosting/VPC operations.
+// The default implementation is mockCloudProvider; a real cloud adapter can
+// replace Service.Cloud without changing persisted state or the API contract.
+type CloudProvider interface {
+	// Info returns the provider name, region and hosting model.
+	Info() (provider, region, hosting string)
+	// CreateVPC provisions a VPC attachment and returns its record.
+	CreateVPC(ctx context.Context, name, cidr, region string) (*VPC, error)
+	// DeleteVPC removes a VPC attachment.
+	DeleteVPC(ctx context.Context, id string) error
+	// Connectivity returns a connectivity probe result for the VPC.
+	Connectivity(ctx context.Context, vpc VPC) (map[string]any, error)
+}
+
+// mockCloudProvider is the local mock adapter. It reports every attachment
+// as connected with zero latency and performs no real network provisioning.
+type mockCloudProvider struct{}
+
+func (mockCloudProvider) Info() (string, string, string) { return "mock", "local", "managed" }
+
+func (mockCloudProvider) CreateVPC(_ context.Context, name, cidr, region string) (*VPC, error) {
+	return &VPC{
+		ID:        "vpc-" + randomHexID(6),
+		Name:      name,
+		CIDR:      cidr,
+		Region:    region,
+		Provider:  "mock",
+		Status:    "connected",
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}, nil
+}
+
+func (mockCloudProvider) DeleteVPC(context.Context, string) error { return nil }
+
+func (mockCloudProvider) Connectivity(_ context.Context, vpc VPC) (map[string]any, error) {
+	return map[string]any{
+		"id":        vpc.ID,
+		"status":    vpc.Status,
+		"cidr":      vpc.CIDR,
+		"region":    vpc.Region,
+		"provider":  vpc.Provider,
+		"latencyMs": 0,
+	}, nil
+}
+
+// mockChatResponseNote: mock chat responses are only returned when
+// Config.MockMode is explicitly enabled.
 
 // desiredWorkers computes the policy target replica count:
 // clamp(ceil(load / targetConcurrency), minWorkers, maxWorkers) when
@@ -133,7 +183,7 @@ func desiredWorkers(policy AutoscalePolicy, metrics AutoscaleMetrics) int {
 
 // CloudInfo returns the cloud hosting and VPC view.
 func (s *Service) CloudInfo(ctx context.Context) (*CloudInfo, error) {
-	state, err := s.store.Load(ctx)
+	state, err := s.cachedState(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -141,11 +191,15 @@ func (s *Service) CloudInfo(ctx context.Context) (*CloudInfo, error) {
 	if vpcs == nil {
 		vpcs = []VPC{}
 	}
-	return &CloudInfo{Provider: "mock", Region: "local", Hosting: "managed", VPCs: vpcs}, nil
+	providerName, region, hosting := "mock", "local", "managed"
+	if s.Cloud != nil {
+		providerName, region, hosting = s.Cloud.Info()
+	}
+	return &CloudInfo{Provider: providerName, Region: region, Hosting: hosting, VPCs: vpcs}, nil
 }
 
-// CreateVPC registers a VPC attachment through the configured (local mock)
-// cloud adapter.
+// CreateVPC registers a VPC attachment through the configured cloud provider
+// adapter.
 func (s *Service) CreateVPC(ctx context.Context, req VPCRequest) (*VPC, error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" || len(name) > 64 {
@@ -155,7 +209,7 @@ func (s *Service) CreateVPC(ctx context.Context, req VPCRequest) (*VPC, error) {
 	if cidr == "" {
 		cidr = "10.0.0.0/8"
 	}
-	if _, _, err := parseCIDR(cidr); err != nil {
+	if _, _, err := validateCIDR(cidr); err != nil {
 		return nil, errorf(http.StatusBadRequest, "CIDR 格式无效")
 	}
 	region := strings.TrimSpace(req.Region)
@@ -173,27 +227,20 @@ func (s *Service) CreateVPC(ctx context.Context, req VPCRequest) (*VPC, error) {
 			return nil, errorf(http.StatusConflict, "VPC 名称已存在")
 		}
 	}
-	state.VPCCounter++
-	vpc := VPC{
-		ID:        "vpc-" + randomHexID(6),
-		Name:      name,
-		CIDR:      cidr,
-		Region:    region,
-		Provider:  "mock",
-		Status:    "connected",
-		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	provider := s.Cloud
+	if provider == nil {
+		return nil, errorf(http.StatusServiceUnavailable, "云服务适配器未配置")
 	}
-	state.VPCs = append(state.VPCs, vpc)
-	if err := s.store.Save(ctx, state); err != nil {
+	vpc, err := provider.CreateVPC(ctx, name, cidr, region)
+	if err != nil {
 		return nil, err
 	}
-	return &vpc, nil
-}
-
-func parseCIDR(cidr string) (string, string, error) {
-	// Lightweight validation avoiding net.ParseCIDR's strict IPv6 handling is
-	// unnecessary; import net in cloud_cidr.go to keep this file tidy.
-	return validateCIDR(cidr)
+	state.VPCCounter++
+	state.VPCs = append(state.VPCs, *vpc)
+	if err := s.saveState(ctx, state); err != nil {
+		return nil, err
+	}
+	return vpc, nil
 }
 
 // DeleteVPC removes a VPC attachment.
@@ -214,27 +261,27 @@ func (s *Service) DeleteVPC(ctx context.Context, id string) error {
 	if index < 0 {
 		return errorf(http.StatusNotFound, "VPC 不存在")
 	}
+	if s.Cloud != nil {
+		if err := s.Cloud.DeleteVPC(ctx, id); err != nil {
+			return err
+		}
+	}
 	state.VPCs = append(state.VPCs[:index], state.VPCs[index+1:]...)
-	return s.store.Save(ctx, state)
+	return s.saveState(ctx, state)
 }
 
-// VPCConnectivity probes the VPC adapter (local mock always reports the
-// configured attachment as reachable).
+// VPCConnectivity probes the configured cloud provider adapter.
 func (s *Service) VPCConnectivity(ctx context.Context, id string) (map[string]any, error) {
-	state, err := s.store.Load(ctx)
+	state, err := s.cachedState(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, vpc := range state.VPCs {
 		if vpc.ID == id {
-			return map[string]any{
-				"id":        vpc.ID,
-				"status":    vpc.Status,
-				"cidr":      vpc.CIDR,
-				"region":    vpc.Region,
-				"provider":  vpc.Provider,
-				"latencyMs": 0,
-			}, nil
+			if s.Cloud == nil {
+				return nil, errorf(http.StatusServiceUnavailable, "云服务适配器未配置")
+			}
+			return s.Cloud.Connectivity(ctx, vpc)
 		}
 	}
 	return nil, errorf(http.StatusNotFound, "VPC 不存在")
@@ -242,7 +289,7 @@ func (s *Service) VPCConnectivity(ctx context.Context, id string) (map[string]an
 
 // RemoteAgents lists registered remote agents without their credentials.
 func (s *Service) RemoteAgents(ctx context.Context) ([]RemoteAgent, error) {
-	state, err := s.store.Load(ctx)
+	state, err := s.cachedState(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +355,7 @@ func (s *Service) RegisterRemoteAgent(ctx context.Context, req RemoteAgentReques
 	if !replaced {
 		state.RemoteAgents = append(state.RemoteAgents, agent)
 	}
-	if err := s.store.Save(ctx, state); err != nil {
+	if err := s.saveState(ctx, state); err != nil {
 		return nil, err
 	}
 	view := agent
@@ -335,12 +382,12 @@ func (s *Service) DeleteRemoteAgent(ctx context.Context, name string) error {
 		return errorf(http.StatusNotFound, "远程 Agent 不存在")
 	}
 	state.RemoteAgents = append(state.RemoteAgents[:index], state.RemoteAgents[index+1:]...)
-	return s.store.Save(ctx, state)
+	return s.saveState(ctx, state)
 }
 
 // Images lists custom hosted images.
 func (s *Service) Images(ctx context.Context) ([]CustomImage, error) {
-	state, err := s.store.Load(ctx)
+	state, err := s.cachedState(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -397,7 +444,7 @@ func (s *Service) RegisterImage(ctx context.Context, req ImageRequest) (*CustomI
 	if !replaced {
 		state.Images = append(state.Images, entry)
 	}
-	if err := s.store.Save(ctx, state); err != nil {
+	if err := s.saveState(ctx, state); err != nil {
 		return nil, err
 	}
 	return &entry, nil
@@ -422,12 +469,12 @@ func (s *Service) DeleteImage(ctx context.Context, name string) error {
 		return errorf(http.StatusNotFound, "自定义镜像不存在")
 	}
 	state.Images = append(state.Images[:index], state.Images[index+1:]...)
-	return s.store.Save(ctx, state)
+	return s.saveState(ctx, state)
 }
 
 // GetAutoscale returns the elasticity policy and a live recommendation.
 func (s *Service) GetAutoscale(ctx context.Context) (*AutoscaleStatus, error) {
-	state, err := s.store.Load(ctx)
+	state, err := s.cachedState(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -455,16 +502,16 @@ func (s *Service) PutAutoscale(ctx context.Context, policy AutoscalePolicy) (*Au
 		return nil, err
 	}
 	state.Autoscale = policy
-	if err := s.store.Save(ctx, state); err != nil {
+	if err := s.saveState(ctx, state); err != nil {
 		return nil, err
 	}
 	return s.autoscaleStatus(ctx, state)
 }
 
 // EvaluateAutoscale computes the desired worker count for the current load
-// and reports the scaler's current worker count.
+// and reports the counter's current worker count.
 func (s *Service) EvaluateAutoscale(ctx context.Context) (*AutoscaleStatus, error) {
-	state, err := s.store.Load(ctx)
+	state, err := s.cachedState(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -478,8 +525,8 @@ func (s *Service) autoscaleStatus(ctx context.Context, state *State) (*Autoscale
 	metrics := AutoscaleMetrics{ActiveSessions: activeSessions, ActiveRequests: activeRequests}
 	desired := desiredWorkers(policy, metrics)
 	workers := desired
-	if s.Scaler != nil {
-		current, err := s.Scaler.Workers(ctx, policy, metrics)
+	if s.WorkerCounter != nil {
+		current, err := s.WorkerCounter.Workers(ctx, policy, metrics)
 		if err != nil {
 			return nil, err
 		}

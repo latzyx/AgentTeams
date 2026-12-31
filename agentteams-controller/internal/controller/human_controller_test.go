@@ -1195,3 +1195,32 @@ func TestHumanReconciler_FileAreaStoragePhase(t *testing.T) {
 		}
 	})
 }
+
+// TestExternalSSOHumanDeleteDeactivatesMatrixAccount verifies M4/H2: an
+// external_sso Human (e.g. synced from WeCom with spec.identitySource) has
+// its Matrix account deactivated when the Human CR is deleted for offboarding.
+func TestExternalSSOHumanDeleteDeactivatesMatrixAccount(t *testing.T) {
+	h := newHuman("sso-lin", v1beta1.HumanSpec{
+		DisplayName:     "Lin",
+		PermissionLevel: 2,
+		IdentitySource:  &v1beta1.IdentitySourceSpec{Issuer: "wecom", Subject: "lin"},
+	})
+	rig := newHumanRig(t, h)
+	rig.prov.AppServiceEnabled = true
+	current, _, err := rig.reconcile("sso-lin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status.MatrixUserID == "" {
+		t.Fatalf("expected reconciled Matrix user id, status=%+v", current.Status)
+	}
+	if err := rig.client.Delete(context.Background(), current); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := rig.reconcile("sso-lin"); err != nil {
+		t.Fatal(err)
+	}
+	if len(rig.prov.Calls.DeactivateHumanUser) == 0 {
+		t.Fatalf("external_sso human deletion did not call DeactivateHumanUser: %+v", rig.prov.Calls)
+	}
+}

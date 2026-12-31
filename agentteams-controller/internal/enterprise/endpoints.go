@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
@@ -49,7 +48,7 @@ func endpointView(ep *Endpoint) Endpoint {
 	out.Versions = make([]EndpointVersion, len(ep.Versions))
 	copy(out.Versions, ep.Versions)
 	for i := range out.Versions {
-		out.Versions[i].WorkerKey = ""
+		out.Versions[i].WorkerKeyRef = ""
 	}
 	out.Keys = make([]EndpointKey, len(ep.Keys))
 	for i, k := range ep.Keys {
@@ -68,7 +67,7 @@ func endpointView(ep *Endpoint) Endpoint {
 // ListEndpoints returns all endpoints for administrators; other callers see
 // only enabled endpoints granted to their primary department.
 func (s *Service) ListEndpoints(ctx context.Context, caller *authpkg.CallerIdentity) ([]Endpoint, error) {
-	state, err := s.store.Load(ctx)
+	state, err := s.cachedState(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -169,6 +168,9 @@ func (s *Service) MutateEndpoint(ctx context.Context, name string, req EndpointR
 		}
 		switch {
 		case req.Worker != "":
+			if err := s.requireK8sClient(); err != nil {
+				return nil, err
+			}
 			var worker v1beta1.Worker
 			if err := s.client.Get(ctx, client.ObjectKey{Name: req.Worker, Namespace: s.namespace}, &worker); err != nil {
 				if apierrors.IsNotFound(err) {
@@ -179,11 +181,16 @@ func (s *Service) MutateEndpoint(ctx context.Context, name string, req EndpointR
 			if worker.Annotations[v1beta1.WorkerAPIDomain] == "" {
 				return nil, errorf(http.StatusBadRequest, "Worker 尚未开启 API 发布")
 			}
-			if strings.TrimSpace(req.WorkerKey) == "" {
+			key := strings.TrimSpace(req.WorkerKey)
+			if key == "" {
 				return nil, errorf(http.StatusBadRequest, "请提供 Worker API 调用密钥")
 			}
+			ref := "wk-" + randomHexID(12)
+			if err := s.Secrets.Put(ctx, ref, key); err != nil {
+				return nil, errorf(http.StatusInternalServerError, "保存 Worker 调用密钥失败：%v", err)
+			}
 			entry.Worker = req.Worker
-			entry.WorkerKey = req.WorkerKey
+			entry.WorkerKeyRef = ref
 		case req.Target != "":
 			target, err := s.findTarget(ctx, state, req.Target)
 			if err != nil {
@@ -201,7 +208,7 @@ func (s *Service) MutateEndpoint(ctx context.Context, name string, req EndpointR
 		}
 		ep.Versions = append(ep.Versions, entry)
 		bump()
-		if err := s.store.Save(ctx, state); err != nil {
+		if err := s.saveState(ctx, state); err != nil {
 			return nil, err
 		}
 		return map[string]any{"revision": ep.Revision}, nil
@@ -239,7 +246,7 @@ func (s *Service) MutateEndpoint(ctx context.Context, name string, req EndpointR
 		ep.Active = version
 		ep.Enabled = true
 		bump()
-		if err := s.store.Save(ctx, state); err != nil {
+		if err := s.saveState(ctx, state); err != nil {
 			return nil, err
 		}
 		return map[string]any{"revision": ep.Revision}, nil
@@ -253,7 +260,7 @@ func (s *Service) MutateEndpoint(ctx context.Context, name string, req EndpointR
 		}
 		ep.Enabled = false
 		bump()
-		if err := s.store.Save(ctx, state); err != nil {
+		if err := s.saveState(ctx, state); err != nil {
 			return nil, err
 		}
 		return map[string]any{"revision": ep.Revision}, nil
@@ -274,7 +281,15 @@ func (s *Service) MutateEndpoint(ctx context.Context, name string, req EndpointR
 				if strings.TrimSpace(req.WorkerKey) == "" {
 					return nil, errorf(http.StatusBadRequest, "请提供 Worker API 调用密钥")
 				}
-				ep.Versions[i].WorkerKey = req.WorkerKey
+				key := strings.TrimSpace(req.WorkerKey)
+				ref := ep.Versions[i].WorkerKeyRef
+				if ref == "" {
+					ref = "wk-" + randomHexID(12)
+				}
+				if err := s.Secrets.Put(ctx, ref, key); err != nil {
+					return nil, errorf(http.StatusInternalServerError, "保存 Worker 调用密钥失败：%v", err)
+				}
+				ep.Versions[i].WorkerKeyRef = ref
 				found = true
 				break
 			}
@@ -283,7 +298,7 @@ func (s *Service) MutateEndpoint(ctx context.Context, name string, req EndpointR
 			return nil, errorf(http.StatusBadRequest, "版本不存在")
 		}
 		bump()
-		if err := s.store.Save(ctx, state); err != nil {
+		if err := s.saveState(ctx, state); err != nil {
 			return nil, err
 		}
 		return map[string]any{"revision": ep.Revision}, nil
@@ -310,7 +325,7 @@ func (s *Service) MutateEndpoint(ctx context.Context, name string, req EndpointR
 		ep.MaxConcurrent = *req.MaxConcurrent
 		ep.Departments = departments
 		bump()
-		if err := s.store.Save(ctx, state); err != nil {
+		if err := s.saveState(ctx, state); err != nil {
 			return nil, err
 		}
 		return map[string]any{"revision": ep.Revision}, nil
@@ -319,7 +334,7 @@ func (s *Service) MutateEndpoint(ctx context.Context, name string, req EndpointR
 		if ep == nil {
 			return nil, errorf(http.StatusNotFound, "Endpoint 不存在")
 		}
-		if req.Revision != "" && req.Revision != ep.Revision {
+		if req.Revision == "" || req.Revision != ep.Revision {
 			return nil, errorf(http.StatusConflict, "配置已变化，请刷新")
 		}
 		label := strings.TrimSpace(req.Label)
@@ -334,7 +349,7 @@ func (s *Service) MutateEndpoint(ctx context.Context, name string, req EndpointR
 		expires := time.Now().UTC().Add(time.Duration(req.ExpiresInDays) * 24 * time.Hour).Format(time.RFC3339)
 		ep.Keys = append(ep.Keys, EndpointKey{ID: id, Label: label, Expires: expires, Hash: hashToken(raw)})
 		bump()
-		if err := s.store.Save(ctx, state); err != nil {
+		if err := s.saveState(ctx, state); err != nil {
 			return nil, err
 		}
 		return map[string]any{"apiKey": raw, "revision": ep.Revision}, nil
@@ -343,7 +358,7 @@ func (s *Service) MutateEndpoint(ctx context.Context, name string, req EndpointR
 		if ep == nil {
 			return nil, errorf(http.StatusNotFound, "Endpoint 不存在")
 		}
-		if req.Revision != "" && req.Revision != ep.Revision {
+		if req.Revision == "" || req.Revision != ep.Revision {
 			return nil, errorf(http.StatusConflict, "配置已变化，请刷新")
 		}
 		index := -1
@@ -358,7 +373,7 @@ func (s *Service) MutateEndpoint(ctx context.Context, name string, req EndpointR
 		}
 		ep.Keys = append(ep.Keys[:index], ep.Keys[index+1:]...)
 		bump()
-		if err := s.store.Save(ctx, state); err != nil {
+		if err := s.saveState(ctx, state); err != nil {
 			return nil, err
 		}
 		return map[string]any{"revision": ep.Revision}, nil
@@ -413,7 +428,7 @@ func (s *Service) versionHealthSpec(ctx context.Context, state *State, version E
 // preflightEndpointHealth validates the publish/rollback request against a
 // lock-free state snapshot and runs the health probe outside stateMu.
 func (s *Service) preflightEndpointHealth(ctx context.Context, name string, req EndpointRequest) (endpointHealthSnapshot, error) {
-	state, err := s.store.Load(ctx)
+	state, err := s.cachedState(ctx)
 	if err != nil {
 		return endpointHealthSnapshot{}, err
 	}
@@ -441,11 +456,17 @@ func (s *Service) preflightEndpointHealth(ctx context.Context, name string, req 
 	}
 	switch {
 	case snap.Worker != "":
+		if err := s.requireK8sClient(); err != nil {
+			return snap, err
+		}
 		var worker v1beta1.Worker
 		if err := s.client.Get(ctx, client.ObjectKey{Name: snap.Worker, Namespace: s.namespace}, &worker); err != nil {
-			return snap, errorf(http.StatusBadRequest, "Worker 不存在")
+			if apierrors.IsNotFound(err) {
+				return snap, errorf(http.StatusBadRequest, "Worker 不存在")
+			}
+			return snap, err
 		}
-		if entry.WorkerKey == "" {
+		if entry.WorkerKeyRef == "" {
 			return snap, errorf(http.StatusBadRequest, "缺少 Worker API 调用密钥")
 		}
 		if s.WorkerEndpoint != nil {
@@ -463,6 +484,13 @@ func (s *Service) preflightEndpointHealth(ctx context.Context, name string, req 
 		}
 	}
 	return snap, nil
+}
+
+func (s *Service) requireK8sClient() error {
+	if s.client == nil {
+		return errorf(http.StatusServiceUnavailable, "集群客户端不可用")
+	}
+	return nil
 }
 
 // checkTargetHealthy probes a remote/managed target URL with a short bounded
@@ -522,52 +550,36 @@ func (s *Service) findTarget(ctx context.Context, state *State, name string) (Ta
 
 // ---------- Chat completions ----------
 
-// semaphores holds the per-endpoint concurrency gates.
-var (
-	semMu  sync.Mutex
-	semMap = map[string]chan struct{}{}
-)
-
-func acquireEndpointSlot(name string, limit int) (func(), bool) {
+// acquireEndpointSlot reserves one concurrency slot for this Service and
+// tracks the in-flight request for autoscale reporting. Semaphores are scoped
+// to the Service instance so tests and multiple Services do not share state.
+func (s *Service) acquireEndpointSlot(name string, limit int) (func(), bool) {
 	if limit < 1 {
 		limit = 1
 	}
 	if limit > 256 {
 		limit = 256
 	}
-	semMu.Lock()
-	ch := semMap[name]
+	s.semMu.Lock()
+	if s.semMap == nil {
+		s.semMap = map[string]chan struct{}{}
+	}
+	ch := s.semMap[name]
 	if ch == nil || cap(ch) != limit {
 		ch = make(chan struct{}, limit)
-		semMap[name] = ch
+		s.semMap[name] = ch
 	}
-	semMu.Unlock()
+	s.semMu.Unlock()
 	select {
 	case ch <- struct{}{}:
-		return func() { <-ch }, true
+		s.activeRequests.Add(1)
+		return func() {
+			s.activeRequests.Add(-1)
+			<-ch
+		}, true
 	default:
 		return nil, false
 	}
-}
-
-// acquireEndpointSlot reserves one concurrency slot and tracks the in-flight
-// request on the service for autoscale reporting.
-func (s *Service) acquireEndpointSlot(name string, limit int) (func(), bool) {
-	release, ok := acquireEndpointSlot(name, limit)
-	if !ok {
-		return nil, false
-	}
-	s.activeRequests.Add(1)
-	return func() {
-		s.activeRequests.Add(-1)
-		release()
-	}, true
-}
-
-func resetEndpointSemaphoresForTest() {
-	semMu.Lock()
-	semMap = map[string]chan struct{}{}
-	semMu.Unlock()
 }
 
 // ChatCompletions serves POST /endpoints/{name}/v1/chat/completions.
@@ -578,20 +590,20 @@ func (s *Service) ChatCompletions(ctx context.Context, name string, body []byte,
 	if !json.Valid(body) {
 		return nil, http.StatusBadRequest, errorf(http.StatusBadRequest, "请求体不是有效 JSON")
 	}
-	s.stateMu.Lock()
-	state, err := s.store.Load(ctx)
+	state, err := s.cachedState(ctx)
 	if err != nil {
-		s.stateMu.Unlock()
 		return nil, http.StatusInternalServerError, err
 	}
 	ep := state.Endpoints[name]
 	if ep == nil {
-		s.stateMu.Unlock()
 		return nil, http.StatusNotFound, errorf(http.StatusNotFound, "Endpoint 不存在")
 	}
 	admin := isAdminCaller(caller)
 	authorized := false
 	if caller.Role == RoleEndpointKey {
+		if caller.EndpointName != "" && caller.EndpointName != name {
+			return nil, http.StatusForbidden, errorf(http.StatusForbidden, "Endpoint 调用密钥不属于该服务")
+		}
 		for _, key := range ep.Keys {
 			if key.ID == caller.Username {
 				authorized = true
@@ -609,16 +621,13 @@ func (s *Service) ChatCompletions(ctx context.Context, name string, body []byte,
 		}
 	}
 	if !authorized {
-		s.stateMu.Unlock()
 		return nil, http.StatusForbidden, errorf(http.StatusForbidden, "无权访问该服务")
 	}
 	if !ep.Enabled {
-		s.stateMu.Unlock()
 		return nil, http.StatusServiceUnavailable, errorf(http.StatusServiceUnavailable, "服务已下线")
 	}
 	version, ok := findVersion(ep, ep.Active)
 	maxConcurrent := ep.MaxConcurrent
-	s.stateMu.Unlock()
 	if !ok {
 		return nil, http.StatusServiceUnavailable, errorf(http.StatusServiceUnavailable, "服务尚未发布")
 	}
@@ -630,29 +639,92 @@ func (s *Service) ChatCompletions(ctx context.Context, name string, body []byte,
 
 	switch {
 	case version.Worker != "":
-		if s.WorkerEndpoint == nil {
-			return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "Worker 调用通道未配置")
-		}
-		if version.WorkerKey == "" {
+		if version.WorkerKeyRef == "" {
 			return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "缺少 Worker 调用密钥")
 		}
-		url, err := s.WorkerEndpoint(ctx, version.Worker)
-		if err != nil {
-			return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "无法连接 Worker：%v", err)
-		}
-		return s.forwardChat(ctx, url, version.WorkerKey, body)
+		return s.invokeWorker(ctx, version.Worker, version.WorkerKeyRef, body)
 	case version.Target != "":
 		target, err := s.findTarget(ctx, state, version.Target)
 		if err != nil {
 			return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "部署目标不可用")
 		}
 		if target.URL == "" {
+			if !s.cfg.MockMode {
+				return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "部署目标未配置调用地址")
+			}
 			return mockChatResponse(name, version.Version, body), http.StatusOK, nil
 		}
 		return s.forwardChat(ctx, target.URL, target.Token, body)
 	default:
 		return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "版本未绑定部署目标")
 	}
+}
+
+// WorkerInvoker forwards a chat-completions request to a published Worker.
+// It is a replaceable adapter so deployments can route through the Higress
+// Worker API gateway instead of the controller's direct Worker HTTP adapter.
+type WorkerInvoker interface {
+	Invoke(ctx context.Context, worker, keyRef string, body []byte) ([]byte, int, error)
+}
+
+// HTTPWorkerInvoker is the default direct Worker adapter: it resolves the
+// Worker endpoint (controller-local Pod IP listener), reads the invocation
+// key from SecretStore, and POSTs the request body.
+type HTTPWorkerInvoker struct {
+	ResolveEndpoint func(ctx context.Context, worker string) (string, error)
+	Secrets         SecretStore
+	HTTP            *http.Client
+}
+
+func (i HTTPWorkerInvoker) Invoke(ctx context.Context, worker, keyRef string, body []byte) ([]byte, int, error) {
+	if i.ResolveEndpoint == nil {
+		return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "Worker 调用通道未配置")
+	}
+	if i.Secrets == nil {
+		return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "Worker 密钥存储未配置")
+	}
+	key, err := i.Secrets.Get(ctx, keyRef)
+	if err != nil || key == "" {
+		return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "缺少 Worker 调用密钥")
+	}
+	url, err := i.ResolveEndpoint(ctx, worker)
+	if err != nil {
+		return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "无法连接 Worker：%v", err)
+	}
+	client := i.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "目标地址无效")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "目标服务调用失败：%v", err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "读取目标服务响应失败")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "目标服务返回错误（HTTP %d）", resp.StatusCode)
+	}
+	if !json.Valid(data) {
+		return nil, http.StatusBadGateway, errorf(http.StatusBadGateway, "目标服务响应格式无效")
+	}
+	return data, http.StatusOK, nil
+}
+
+func (s *Service) invokeWorker(ctx context.Context, worker, keyRef string, body []byte) ([]byte, int, error) {
+	invoker := s.WorkerInvoker
+	if invoker == nil {
+		invoker = HTTPWorkerInvoker{ResolveEndpoint: s.WorkerEndpoint, Secrets: s.Secrets, HTTP: s.httpClient}
+	}
+	return invoker.Invoke(ctx, worker, keyRef, body)
 }
 
 func (s *Service) forwardChat(ctx context.Context, url, token string, body []byte) ([]byte, int, error) {

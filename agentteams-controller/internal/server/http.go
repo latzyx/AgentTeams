@@ -728,9 +728,29 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 		mux.Handle("GET /_matrix/app/v1/rooms/{roomAlias}", http.HandlerFunc(asEvents.HandleRoomQuery))
 	}
 
-	// --- Enterprise edition (AgentCore parity) API ---
-	if deps.Enterprise != nil {
+	// --- Enterprise edition API ---
+	if deps.Enterprise != nil && deps.Enterprise.Config().Enabled {
 		ent := enterprise.NewHandler(deps.Enterprise)
+		entCfg := deps.Enterprise.Config()
+		// enterpriseRoute wires unified authentication and restricts
+		// Endpoint invocation keys (atk_) to the owning endpoint's
+		// chat-completions route.
+		enterpriseRoute := func(allowEndpointKey bool, next http.Handler) http.Handler {
+			return mw.Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				caller := authpkg.CallerFromContext(r.Context())
+				if caller != nil && caller.Role == enterprise.RoleEndpointKey {
+					if !allowEndpointKey {
+						httputil.WriteError(w, http.StatusForbidden, "Endpoint 调用密钥仅可用于 chat completions 路由")
+						return
+					}
+					if name := r.PathValue("name"); caller.EndpointName == "" || caller.EndpointName != name {
+						httputil.WriteError(w, http.StatusForbidden, "Endpoint 调用密钥不属于该服务")
+						return
+					}
+				}
+				next.ServeHTTP(w, r)
+			}))
+		}
 		// Public: login page feature probe and WeCom SSO handshake.
 		mux.HandleFunc("GET /api/v1/enterprise/options", ent.Options)
 		mux.HandleFunc("GET /api/v1/enterprise/wecom/login", ent.WeComLogin)
@@ -738,40 +758,47 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 		mux.HandleFunc("GET /api/v1/enterprise/wecom/mock/authorize", ent.WeComMockAuthorize)
 		mux.HandleFunc("POST /api/v1/enterprise/wecom/exchange", ent.WeComExchange)
 		// Session-scoped identity + lifecycle.
-		mux.Handle("GET /api/v1/enterprise/me", mw.Authenticate(http.HandlerFunc(ent.Me)))
-		mux.Handle("POST /api/v1/enterprise/logout", mw.Authenticate(http.HandlerFunc(ent.Logout)))
-		mux.Handle("/api/v1/enterprise/matrix/", http.HandlerFunc(ent.MatrixProxy))
+		mux.Handle("GET /api/v1/enterprise/me", enterpriseRoute(false, http.HandlerFunc(ent.Me)))
+		mux.Handle("POST /api/v1/enterprise/logout", enterpriseRoute(false, http.HandlerFunc(ent.Logout)))
+		mux.Handle("/api/v1/enterprise/matrix/", enterpriseRoute(false, http.HandlerFunc(ent.MatrixProxy)))
 		// Organization / directory sync.
-		mux.Handle("GET /api/v1/enterprise/organization", mw.Authenticate(http.HandlerFunc(ent.Organization)))
-		mux.Handle("POST /api/v1/enterprise/organization/preview", mw.Authenticate(http.HandlerFunc(ent.OrganizationPreview)))
-		mux.Handle("POST /api/v1/enterprise/organization/sync", mw.Authenticate(http.HandlerFunc(ent.OrganizationSync)))
-		mux.Handle("GET /api/v1/enterprise/resources", mw.Authenticate(http.HandlerFunc(ent.Resources)))
+		mux.Handle("GET /api/v1/enterprise/organization", enterpriseRoute(false, http.HandlerFunc(ent.Organization)))
+		mux.Handle("POST /api/v1/enterprise/organization/preview", enterpriseRoute(false, http.HandlerFunc(ent.OrganizationPreview)))
+		mux.Handle("POST /api/v1/enterprise/organization/sync", enterpriseRoute(false, http.HandlerFunc(ent.OrganizationSync)))
+		mux.Handle("GET /api/v1/enterprise/resources", enterpriseRoute(false, http.HandlerFunc(ent.Resources)))
 		// Session management.
-		mux.Handle("GET /api/v1/enterprise/sessions", mw.Authenticate(http.HandlerFunc(ent.Sessions)))
-		mux.Handle("DELETE /api/v1/enterprise/sessions/{id}", mw.Authenticate(http.HandlerFunc(ent.DeleteSession)))
-		mux.Handle("POST /api/v1/enterprise/session/token", mw.Authenticate(http.HandlerFunc(ent.SessionToken)))
+		mux.Handle("GET /api/v1/enterprise/sessions", enterpriseRoute(false, http.HandlerFunc(ent.Sessions)))
+		mux.Handle("DELETE /api/v1/enterprise/sessions/{id}", enterpriseRoute(false, http.HandlerFunc(ent.DeleteSession)))
+		mux.Handle("POST /api/v1/enterprise/session/token", enterpriseRoute(false, http.HandlerFunc(ent.SessionToken)))
 		// Production releases / endpoints.
-		mux.Handle("GET /api/v1/enterprise/endpoints", mw.Authenticate(http.HandlerFunc(ent.Endpoints)))
-		mux.Handle("POST /api/v1/enterprise/endpoints/{name}", mw.Authenticate(http.HandlerFunc(ent.MutateEndpoint)))
-		mux.Handle("POST /api/v1/enterprise/endpoints/{name}/v1/chat/completions", mw.Authenticate(http.HandlerFunc(ent.ChatCompletions)))
-		// MCP tool-level authorization.
-		mux.Handle("GET /api/v1/enterprise/mcp", mw.Authenticate(http.HandlerFunc(ent.MCPPolicies)))
-		mux.Handle("GET /api/v1/enterprise/mcp/{server}/tools", mw.Authenticate(http.HandlerFunc(ent.MCPTools)))
-		mux.Handle("PUT /api/v1/enterprise/mcp/{server}/{worker}", mw.Authenticate(http.HandlerFunc(ent.MCPGrant)))
-		// Cloud hosting, VPC, remote agents, custom images, autoscaling.
-		mux.Handle("GET /api/v1/enterprise/cloud", mw.Authenticate(http.HandlerFunc(ent.Cloud)))
-		mux.Handle("POST /api/v1/enterprise/cloud/vpcs", mw.Authenticate(http.HandlerFunc(ent.CreateVPC)))
-		mux.Handle("DELETE /api/v1/enterprise/cloud/vpcs/{id}", mw.Authenticate(http.HandlerFunc(ent.DeleteVPC)))
-		mux.Handle("GET /api/v1/enterprise/cloud/vpcs/{id}/connectivity", mw.Authenticate(http.HandlerFunc(ent.VPCConnectivity)))
-		mux.Handle("GET /api/v1/enterprise/remote-agents", mw.Authenticate(http.HandlerFunc(ent.RemoteAgents)))
-		mux.Handle("POST /api/v1/enterprise/remote-agents", mw.Authenticate(http.HandlerFunc(ent.RegisterRemoteAgent)))
-		mux.Handle("DELETE /api/v1/enterprise/remote-agents/{name}", mw.Authenticate(http.HandlerFunc(ent.DeleteRemoteAgent)))
-		mux.Handle("GET /api/v1/enterprise/images", mw.Authenticate(http.HandlerFunc(ent.Images)))
-		mux.Handle("POST /api/v1/enterprise/images", mw.Authenticate(http.HandlerFunc(ent.RegisterImage)))
-		mux.Handle("DELETE /api/v1/enterprise/images/{name}", mw.Authenticate(http.HandlerFunc(ent.DeleteImage)))
-		mux.Handle("GET /api/v1/enterprise/autoscale", mw.Authenticate(http.HandlerFunc(ent.Autoscale)))
-		mux.Handle("PUT /api/v1/enterprise/autoscale", mw.Authenticate(http.HandlerFunc(ent.PutAutoscale)))
-		mux.Handle("POST /api/v1/enterprise/autoscale/evaluate", mw.Authenticate(http.HandlerFunc(ent.EvaluateAutoscale)))
+		mux.Handle("GET /api/v1/enterprise/endpoints", enterpriseRoute(false, http.HandlerFunc(ent.Endpoints)))
+		mux.Handle("POST /api/v1/enterprise/endpoints/{name}", enterpriseRoute(false, http.HandlerFunc(ent.MutateEndpoint)))
+		mux.Handle("POST /api/v1/enterprise/endpoints/{name}/v1/chat/completions", enterpriseRoute(true, http.HandlerFunc(ent.ChatCompletions)))
+		// Experimental capability surfaces are mounted only when explicitly enabled.
+		if entCfg.MCPEnabled {
+			// MCP tool-level authorization.
+			mux.Handle("GET /api/v1/enterprise/mcp", enterpriseRoute(false, http.HandlerFunc(ent.MCPPolicies)))
+			mux.Handle("GET /api/v1/enterprise/mcp/{server}/tools", enterpriseRoute(false, http.HandlerFunc(ent.MCPTools)))
+			mux.Handle("PUT /api/v1/enterprise/mcp/{server}/{worker}", enterpriseRoute(false, http.HandlerFunc(ent.MCPGrant)))
+		}
+		if entCfg.CloudEnabled {
+			// Cloud hosting, VPC, remote agents, custom images.
+			mux.Handle("GET /api/v1/enterprise/cloud", enterpriseRoute(false, http.HandlerFunc(ent.Cloud)))
+			mux.Handle("POST /api/v1/enterprise/cloud/vpcs", enterpriseRoute(false, http.HandlerFunc(ent.CreateVPC)))
+			mux.Handle("DELETE /api/v1/enterprise/cloud/vpcs/{id}", enterpriseRoute(false, http.HandlerFunc(ent.DeleteVPC)))
+			mux.Handle("GET /api/v1/enterprise/cloud/vpcs/{id}/connectivity", enterpriseRoute(false, http.HandlerFunc(ent.VPCConnectivity)))
+			mux.Handle("GET /api/v1/enterprise/remote-agents", enterpriseRoute(false, http.HandlerFunc(ent.RemoteAgents)))
+			mux.Handle("POST /api/v1/enterprise/remote-agents", enterpriseRoute(false, http.HandlerFunc(ent.RegisterRemoteAgent)))
+			mux.Handle("DELETE /api/v1/enterprise/remote-agents/{name}", enterpriseRoute(false, http.HandlerFunc(ent.DeleteRemoteAgent)))
+			mux.Handle("GET /api/v1/enterprise/images", enterpriseRoute(false, http.HandlerFunc(ent.Images)))
+			mux.Handle("POST /api/v1/enterprise/images", enterpriseRoute(false, http.HandlerFunc(ent.RegisterImage)))
+			mux.Handle("DELETE /api/v1/enterprise/images/{name}", enterpriseRoute(false, http.HandlerFunc(ent.DeleteImage)))
+		}
+		if entCfg.AutoscaleEnabled {
+			mux.Handle("GET /api/v1/enterprise/autoscale", enterpriseRoute(false, http.HandlerFunc(ent.Autoscale)))
+			mux.Handle("PUT /api/v1/enterprise/autoscale", enterpriseRoute(false, http.HandlerFunc(ent.PutAutoscale)))
+			mux.Handle("POST /api/v1/enterprise/autoscale/evaluate", enterpriseRoute(false, http.HandlerFunc(ent.EvaluateAutoscale)))
+		}
 	}
 
 	// --- Docker API passthrough (embedded mode only) ---

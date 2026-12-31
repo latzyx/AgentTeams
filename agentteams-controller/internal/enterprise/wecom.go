@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,8 +45,16 @@ func NewDirectory(cfg Config) Directory {
 	if !cfg.WeComEnabled {
 		return nil
 	}
-	if cfg.WeComMock || cfg.WeComCorpID == "" || cfg.WeComSecret == "" {
+	if cfg.WeComMock {
+		// The mock directory is only honoured in explicit mock mode; a
+		// production deployment must never fall back to it.
+		if !cfg.MockMode {
+			return nil
+		}
 		return NewMockDirectory()
+	}
+	if cfg.WeComCorpID == "" || cfg.WeComSecret == "" {
+		return nil
 	}
 	return NewWeComDirectory(cfg)
 }
@@ -79,7 +88,15 @@ func (m *MockDirectory) AuthorizeURL(state, redirectURI string) string {
 func (m *MockDirectory) ResolveCode(_ context.Context, code string) (*Identity, error) {
 	userID := strings.TrimPrefix(code, "mock:")
 	if userID == "" {
+		// Default to a non-administrator mock user so an unauthenticated
+		// mock authorize click never grants administrator access.
 		userID = m.users[0].UserID
+		for _, u := range m.users {
+			if u.UserID != "wecom-admin" {
+				userID = u.UserID
+				break
+			}
+		}
 	}
 	for i := range m.users {
 		if m.users[i].UserID == userID {
@@ -110,12 +127,26 @@ type WeComDirectory struct {
 	http *http.Client
 
 	mu          sync.Mutex
+	refreshMu   sync.Mutex
 	accessToken string
 	expiresAt   time.Time
 }
 
 func NewWeComDirectory(cfg Config) *WeComDirectory {
 	return &WeComDirectory{cfg: cfg, http: &http.Client{Timeout: 10 * time.Second}}
+}
+
+// oauthBase returns the configurable OAuth authorize base URL.
+func (d *WeComDirectory) oauthBase() string {
+	return firstNonEmpty(strings.TrimRight(d.cfg.WeComOAuthBase, "/"), "https://open.weixin.qq.com")
+}
+
+// rootDepartment returns the configured directory root department id.
+func (d *WeComDirectory) rootDepartment() int {
+	if d.cfg.WeComRootDept > 0 {
+		return d.cfg.WeComRootDept
+	}
+	return 1
 }
 
 func (d *WeComDirectory) AuthorizeURL(state, redirectURI string) string {
@@ -125,7 +156,7 @@ func (d *WeComDirectory) AuthorizeURL(state, redirectURI string) string {
 	q.Set("response_type", "code")
 	q.Set("scope", "snsapi_base")
 	q.Set("state", state)
-	return "https://open.weixin.qq.com/connect/oauth2/authorize?" + q.Encode() + "#wechat_redirect"
+	return d.oauthBase() + "/connect/oauth2/authorize?" + q.Encode() + "#wechat_redirect"
 }
 
 type wecomEnvelope struct {
@@ -135,10 +166,26 @@ type wecomEnvelope struct {
 
 func (d *WeComDirectory) token(ctx context.Context) (string, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.accessToken != "" && time.Now().Before(d.expiresAt) {
-		return d.accessToken, nil
+		token := d.accessToken
+		d.mu.Unlock()
+		return token, nil
 	}
+	d.mu.Unlock()
+
+	// Serialize refreshes without holding d.mu across the HTTP call so
+	// concurrent callers do not block on each other's network wait; a
+	// caller that waited re-checks the refreshed token first.
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	d.mu.Lock()
+	if d.accessToken != "" && time.Now().Before(d.expiresAt) {
+		token := d.accessToken
+		d.mu.Unlock()
+		return token, nil
+	}
+	d.mu.Unlock()
+
 	q := url.Values{}
 	q.Set("corpid", d.cfg.WeComCorpID)
 	q.Set("corpsecret", d.cfg.WeComSecret)
@@ -157,13 +204,15 @@ func (d *WeComDirectory) token(ctx context.Context) (string, error) {
 	if out.ErrCode != 0 || out.AccessToken == "" {
 		return "", fmt.Errorf("wecom token error %d: %s", out.ErrCode, out.ErrMsg)
 	}
-	d.accessToken = out.AccessToken
 	ttl := time.Duration(out.ExpiresIn) * time.Second
 	if ttl <= 0 {
 		ttl = 2 * time.Hour
 	}
+	d.mu.Lock()
+	d.accessToken = out.AccessToken
 	d.expiresAt = time.Now().Add(ttl - time.Minute)
-	return d.accessToken, nil
+	d.mu.Unlock()
+	return out.AccessToken, nil
 }
 
 func (d *WeComDirectory) get(ctx context.Context, path string) ([]byte, error) {
@@ -303,7 +352,7 @@ func (d *WeComDirectory) Users(ctx context.Context) ([]Identity, error) {
 	}
 	q := url.Values{}
 	q.Set("access_token", token)
-	q.Set("department_id", "1")
+	q.Set("department_id", strconv.Itoa(d.rootDepartment()))
 	q.Set("fetch_child", "1")
 	raw, err := d.get(ctx, "/cgi-bin/user/list?"+q.Encode())
 	if err != nil {

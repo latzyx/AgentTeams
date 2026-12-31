@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"fmt"
 	"context"
 	"testing"
 	"time"
@@ -298,5 +299,49 @@ func TestCompositeReusesVerifiedMatrixTokenOnly(t *testing.T) {
 	}
 	if got := len(client.Actions()); got != 3 {
 		t.Errorf("failed authentication must be retried, got %d reviews", got)
+	}
+}
+
+type enterpriseShapeAuthenticator struct{}
+
+func (enterpriseShapeAuthenticator) Authenticate(context.Context, string) (*CallerIdentity, error) {
+	return nil, fmt.Errorf("%w: not an enterprise token", ErrNotApplicable)
+}
+
+// TestCompositeMatrixCacheShortcutWithEnterpriseAuthenticator guards the H1
+// regression: adding a third authenticator must not disable the Matrix cache
+// shortcut and cause a K8s TokenReview on every cached-token request.
+func TestCompositeMatrixCacheShortcutWithEnterpriseAuthenticator(t *testing.T) {
+	client := fakeclient.NewSimpleClientset()
+	client.PrependReactor("create", "tokenreviews", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, &authenticationv1.TokenReview{}, nil
+	})
+	sa := NewTokenReviewAuthenticator(client, DefaultAudience, DefaultResourcePrefix)
+	human := newHuman("alice", "alice", 2, "market-team")
+	matrix, who := newMatrixAuthTest(t, human)
+	who.userID = "@alice:matrix.local"
+	// Prime the Matrix cache the way a first successful request would.
+	if _, err := matrix.Authenticate(t.Context(), "matrix-token"); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(client.Actions()); got != 0 {
+		t.Fatalf("matrix authenticator unexpectedly called TokenReview %d times", got)
+	}
+	for _, chain := range [][]Authenticator{
+		{enterpriseShapeAuthenticator{}, sa, matrix},
+		{sa, enterpriseShapeAuthenticator{}, matrix},
+		{matrix, enterpriseShapeAuthenticator{}, sa},
+	} {
+		composite := NewCompositeAuthenticator(chain...)
+		id, err := composite.Authenticate(t.Context(), "matrix-token")
+		if err != nil {
+			t.Fatalf("composite authenticate: %v", err)
+		}
+		if id.Username != "alice" {
+			t.Fatalf("username=%q, want alice", id.Username)
+		}
+		if got := len(client.Actions()); got != 0 {
+			t.Fatalf("cached matrix token caused %d TokenReviews, want 0", got)
+		}
 	}
 }

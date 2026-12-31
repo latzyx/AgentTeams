@@ -22,10 +22,11 @@ import (
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/backend"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/config"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/controller"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/controller/humanidentity"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/credentials"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/credprovider"
-	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/executor"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/enterprise"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/executor"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/gateway"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/initializer"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/matrix"
@@ -39,6 +40,7 @@ import (
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/store"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/watcher"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -565,16 +567,24 @@ func (a *App) initAuth(ctx context.Context) error {
 	logger := ctrl.Log.WithName("app")
 
 	entCfg := enterprise.LoadConfig()
-	var entStore enterprise.Store = enterprise.NewMemoryStore()
-	if a.oss != nil {
-		entStore = &enterprise.OSSStore{OSS: a.oss}
+	if entCfg.Enabled {
+		var entStore enterprise.Store = enterprise.NewMemoryStore()
+		if a.oss != nil {
+			entStore = &enterprise.OSSStore{OSS: a.oss}
+		}
+		var entClient crclient.Client
+		if a.mgr != nil {
+			entClient = a.mgr.GetClient()
+		}
+		a.enterprise = enterprise.NewService(entCfg, entStore, entClient, a.namespace, a.cfg.ControllerName)
+		a.enterprise.OSS = a.oss
+		if a.oss != nil {
+			a.enterprise.Secrets = &enterprise.OSSSecretStore{OSS: a.oss}
+		}
+		logger.Info("enterprise API enabled", "mockMode", entCfg.MockMode, "mcp", entCfg.MCPEnabled, "cloud", entCfg.CloudEnabled, "autoscale", entCfg.AutoscaleEnabled)
+	} else {
+		logger.Info("enterprise API disabled (set AGENTTEAMS_ENTERPRISE_ENABLED=1 to enable)")
 	}
-	var entClient crclient.Client
-	if a.mgr != nil {
-		entClient = a.mgr.GetClient()
-	}
-	a.enterprise = enterprise.NewService(entCfg, entStore, entClient, a.namespace, a.cfg.ControllerName)
-	a.enterprise.OSS = a.oss
 
 	if a.restCfg != nil {
 		var err error
@@ -590,7 +600,12 @@ func (a *App) initAuth(ctx context.Context) error {
 		// first so existing SA-based callers are unaffected; a Matrix token
 		// falls through to the Matrix authenticator.
 		matrixAuth := authpkg.NewMatrixTokenAuthenticator(a.mgr.GetClient(), a.namespace, a.matrix)
-		composite := authpkg.NewCompositeAuthenticator(a.enterprise, authenticator, matrixAuth)
+		authenticators := make([]authpkg.Authenticator, 0, 3)
+		if a.enterprise != nil {
+			authenticators = append(authenticators, a.enterprise)
+		}
+		authenticators = append(authenticators, authenticator, matrixAuth)
+		composite := authpkg.NewCompositeAuthenticator(authenticators...)
 		enricher := authpkg.NewCREnricher(a.mgr.GetClient(), a.namespace)
 		authorizer := authpkg.NewAuthorizer()
 		a.authMw = authpkg.NewMiddleware(composite, enricher, authorizer, a.mgr.GetClient(), a.namespace)
@@ -693,12 +708,37 @@ func (a *App) initServiceLayer(ctx context.Context) error {
 
 	if a.enterprise != nil {
 		prov := a.provisioner
+		reader := a.mgr.GetClient()
 		a.enterprise.MatrixToken = func(ctx context.Context, username string) (string, error) {
-			creds, err := prov.EnsureHumanUser(ctx, username)
+			var human v1beta1.Human
+			if err := reader.Get(ctx, crclient.ObjectKey{Name: username, Namespace: a.namespace}, &human); err != nil {
+				return "", err
+			}
+			resolved, err := humanidentity.ResolveHuman(&human.Spec, human.Name, humanidentity.Deps{
+				Provisioner: prov,
+				Domain:      a.cfg.MatrixDomain,
+			})
 			if err != nil {
 				return "", err
 			}
-			return creds.AccessToken, nil
+			return resolved.Source.EnsureUserToken(ctx, &human.Spec, &human.Status, human.Name)
+		}
+		a.enterprise.DeactivateHuman = func(ctx context.Context, name string) error {
+			var human v1beta1.Human
+			if err := reader.Get(ctx, crclient.ObjectKey{Name: name, Namespace: a.namespace}, &human); err != nil {
+				if apierrors.IsNotFound(err) {
+					return nil
+				}
+				return err
+			}
+			resolved, err := humanidentity.ResolveHuman(&human.Spec, human.Name, humanidentity.Deps{
+				Provisioner: prov,
+				Domain:      a.cfg.MatrixDomain,
+			})
+			if err != nil {
+				return err
+			}
+			return resolved.Source.EnsureDeactivated(ctx, &human.Spec, &human.Status)
 		}
 	}
 

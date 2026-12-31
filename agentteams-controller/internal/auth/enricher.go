@@ -53,6 +53,11 @@ func (e *CREnricher) EnrichIdentity(ctx context.Context, identity *CallerIdentit
 		return nil
 	}
 
+	// Endpoint invocation keys carry no Worker CR identity to enrich.
+	if identity.EndpointName != "" {
+		return nil
+	}
+
 	// Every Worker identity is backed by a Worker CR.
 	var worker v1beta1.Worker
 	key := client.ObjectKey{Name: identity.Username, Namespace: e.namespace}

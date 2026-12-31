@@ -63,6 +63,10 @@ type CallerIdentity struct {
 	WorkerResourceVersion   string `json:"-"` // populated only from the Worker informer
 	ServiceAccountNamespace string // namespace parsed from TokenReview username
 	ServiceAccountName      string // service account parsed from TokenReview username
+	// EndpointName is set for enterprise Endpoint invocation keys
+	// (Role == enterprise.RoleEndpointKey) and names the owning endpoint;
+	// such keys are only accepted on that endpoint's chat-completions route.
+	EndpointName string
 }
 
 // TeamMatches reports whether the caller can access the given team. For L2

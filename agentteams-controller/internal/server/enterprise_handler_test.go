@@ -23,6 +23,7 @@ func TestEnterpriseRoutesWired(t *testing.T) {
 	k8s := fake.NewClientBuilder().WithScheme(newServerTestScheme(t)).Build()
 	cfg := enterprise.Config{
 		Enabled:       true,
+		MockMode:      true,
 		WeComEnabled:  true,
 		WeComMock:     true,
 		MatrixDomain:  "test.local",
@@ -129,6 +130,7 @@ func TestEnterpriseMatrixProxyRejectsRemovedHuman(t *testing.T) {
 	k8s := fake.NewClientBuilder().WithScheme(newServerTestScheme(t)).Build()
 	cfg := enterprise.Config{
 		Enabled:       true,
+		MockMode:      true,
 		WeComEnabled:  true,
 		WeComMock:     true,
 		MatrixDomain:  "test.local",
@@ -167,7 +169,7 @@ func TestEnterpriseMatrixProxyRejectsRemovedHuman(t *testing.T) {
 		t.Fatalf("valid session via matrix route: %d %s", rec.Code, rec.Body.String())
 	}
 	var human v1beta1.Human
-	if err := k8s.Get(ctx, client.ObjectKey{Name: "wecom-wecom-admin", Namespace: "default"}, &human); err != nil {
+	if err := k8s.Get(ctx, client.ObjectKey{Name: "wecom-wecom-admin-4d98f6", Namespace: "default"}, &human); err != nil {
 		t.Fatal(err)
 	}
 	if err := k8s.Delete(ctx, &human); err != nil {
@@ -175,5 +177,138 @@ func TestEnterpriseMatrixProxyRejectsRemovedHuman(t *testing.T) {
 	}
 	if rec := callProxy(); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("removed Human reached matrix route: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestEndpointKeyRestrictedToOwningChatRoute verifies H7: an atk_ invocation
+// key authenticates only the chat-completions route of its owning endpoint.
+func TestEndpointKeyRestrictedToOwningChatRoute(t *testing.T) {
+	ctx := context.Background()
+	store := ossfake.NewMemory()
+	k8s := fake.NewClientBuilder().WithScheme(newServerTestScheme(t)).Build()
+	cfg := enterprise.Config{
+		Enabled:       true,
+		MockMode:      true,
+		MatrixDomain:  "test.local",
+		DashboardBase: "/dashboard",
+		Targets: map[string]enterprise.TargetConfig{
+			"mock-image": {Kind: "managed"},
+		},
+	}
+	svc := enterprise.NewService(cfg, enterprise.NewMemoryStore(), k8s, "default", "")
+	svc.OSS = store
+	auth := authpkg.NewCompositeAuthenticator(svc)
+	mw := authpkg.NewMiddleware(auth, nil, authpkg.NewAuthorizer(), k8s, "default")
+	mux := NewHTTPServer(":0", ServerDeps{Client: k8s, APIReader: k8s, Namespace: "default", OSS: store, AuthMw: mw, Enterprise: svc}).Mux
+
+	publish := func(name string) string {
+		staged, err := svc.MutateEndpoint(ctx, name, enterprise.EndpointRequest{Action: "stage", Version: "v1", Target: "mock-image"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		published, err := svc.MutateEndpoint(ctx, name, enterprise.EndpointRequest{Action: "publish", Revision: staged["revision"].(string), Version: "v1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := svc.MutateEndpoint(ctx, name, enterprise.EndpointRequest{Action: "key-create", Revision: published["revision"].(string), Label: "app", ExpiresInDays: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key["apiKey"].(string)
+	}
+	keyA := publish("alpha")
+	publish("beta")
+
+	do := func(method, path, token, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		var r *http.Request
+		if body != "" {
+			r = httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		} else {
+			r = httptest.NewRequest(method, path, nil)
+		}
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		mux.ServeHTTP(rec, r)
+		return rec
+	}
+	// Own chat route succeeds.
+	rec := do(http.MethodPost, "/api/v1/enterprise/endpoints/alpha/v1/chat/completions", keyA, `{"messages":[{"role":"user","content":"hi"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("own chat route: %d %s", rec.Code, rec.Body.String())
+	}
+	// Other routes reject the endpoint key.
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/api/v1/enterprise/me", ""},
+		{http.MethodPost, "/api/v1/enterprise/session/token", ""},
+		{http.MethodPost, "/api/v1/enterprise/logout", ""},
+		{http.MethodGet, "/api/v1/enterprise/matrix/_matrix/client/v3/sync", ""},
+		{http.MethodGet, "/api/v1/enterprise/endpoints", ""},
+		{http.MethodGet, "/api/v1/enterprise/sessions", ""},
+		{http.MethodGet, "/api/v1/enterprise/resources", ""},
+		{http.MethodPost, "/api/v1/enterprise/endpoints/beta/v1/chat/completions", `{"messages":[]}`},
+	} {
+		rec := do(tc.method, tc.path, keyA, tc.body)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s %s with endpoint key: got %d %s, want 403", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// TestEnterpriseMatrixRouteUsesUnifiedAuth verifies M1: the matrix proxy is
+// wrapped in mw.Authenticate and restricts forwarded paths.
+func TestEnterpriseMatrixRouteUsesUnifiedAuth(t *testing.T) {
+	ctx := context.Background()
+	store := ossfake.NewMemory()
+	k8s := fake.NewClientBuilder().WithScheme(newServerTestScheme(t)).Build()
+	cfg := enterprise.Config{
+		Enabled:       true,
+		MockMode:      true,
+		WeComEnabled:  true,
+		WeComMock:     true,
+		MatrixDomain:  "test.local",
+		DashboardBase: "/dashboard",
+	}
+	svc := enterprise.NewService(cfg, enterprise.NewMemoryStore(), k8s, "default", "")
+	auth := authpkg.NewCompositeAuthenticator(svc)
+	mw := authpkg.NewMiddleware(auth, nil, authpkg.NewAuthorizer(), k8s, "default")
+	mux := NewHTTPServer(":0", ServerDeps{Client: k8s, APIReader: k8s, Namespace: "default", OSS: store, AuthMw: mw, Enterprise: svc}).Mux
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/enterprise/matrix/_matrix/client/v3/sync", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("matrix route without auth: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rules := []enterprise.Rule{{DepartmentID: 1, PermissionLevel: 1}}
+	plan, err := svc.Preview(ctx, &rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Sync(ctx, plan.Revision, &rules, false); err != nil {
+		t.Fatal(err)
+	}
+	ticket, err := svc.CompleteLogin(ctx, "mock:wecom-admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, _, err := svc.ExchangeTicket(ctx, ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := payload["token"].(string)
+	call := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := call("/api/v1/enterprise/matrix/_matrix/client/v3/sync"); rec.Code != http.StatusOK {
+		t.Fatalf("authenticated matrix sync: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call("/api/v1/enterprise/matrix/_synapse/admin/v1/users"); rec.Code != http.StatusNotFound {
+		t.Fatalf("non-whitelisted matrix path: %d %s", rec.Code, rec.Body.String())
 	}
 }

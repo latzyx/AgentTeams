@@ -155,12 +155,12 @@ func TestAutoscaleScalerKubernetesWorkers(t *testing.T) {
 
 	// Scaler adapter is pluggable and errors propagate.
 	boom := errors.New("scaler down")
-	svc.Scaler = staticScaler{workers: 7}
+	svc.WorkerCounter = staticScaler{workers: 7}
 	status, err = svc.GetAutoscale(ctx)
 	if err != nil || status.Workers != 7 {
 		t.Fatalf("custom scaler: %+v %v", status, err)
 	}
-	svc.Scaler = staticScaler{err: boom}
+	svc.WorkerCounter = staticScaler{err: boom}
 	if _, err := svc.EvaluateAutoscale(ctx); !errors.Is(err, boom) {
 		t.Fatalf("expected scaler error, got %v", err)
 	}
@@ -312,7 +312,7 @@ func TestMatrixProxyRejectsOffboardedSession(t *testing.T) {
 	if rec := callProxy(); rec.Code != http.StatusOK {
 		t.Fatalf("valid session proxy: %d %s", rec.Code, rec.Body.String())
 	}
-	derived, err := svc.IssueAPIToken(&authpkg.CallerIdentity{Role: authpkg.RoleAdmin, Username: "wecom-wecom-admin", HumanPermissionLevel: 1}, token)
+	derived, err := svc.IssueAPIToken(&authpkg.CallerIdentity{Role: authpkg.RoleAdmin, Username: "wecom-wecom-admin-4d98f6", HumanPermissionLevel: 1}, token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +320,7 @@ func TestMatrixProxyRejectsOffboardedSession(t *testing.T) {
 	// Removing the Human CR (offboarding outside sync) revokes proxy access
 	// immediately even though the in-memory session still exists.
 	var human v1beta1.Human
-	if err := k8s.Get(ctx, client.ObjectKey{Name: "wecom-wecom-admin", Namespace: "default"}, &human); err != nil {
+	if err := k8s.Get(ctx, client.ObjectKey{Name: "wecom-wecom-admin-4d98f6", Namespace: "default"}, &human); err != nil {
 		t.Fatal(err)
 	}
 	if err := k8s.Delete(ctx, &human); err != nil {
@@ -450,7 +450,6 @@ func TestAdminHumanCRBindingStillEnforced(t *testing.T) {
 
 func TestEndpointPublishHealthProbeDoesNotHoldStateLock(t *testing.T) {
 	ctx := context.Background()
-	resetEndpointSemaphoresForTest()
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var startedOnce sync.Once

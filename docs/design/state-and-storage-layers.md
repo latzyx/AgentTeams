@@ -48,8 +48,12 @@ created by optional components.
 | `agentteams-config/{workers,teams,humans}/…`, `agentteams-config/packages/…` | Controller | Resource manifests and package archives (`agentteams-controller/internal/config/config.go`; `agentteams-controller/internal/executor/package.go`) |
 | `humans/<name>/files/…`, `.trash/`, `.uploads/`, `.control/…` | Controller human file API | `.control/` holds quota/trash/presign/lock state (`agentteams-controller/internal/server/human_files_handler.go`) |
 | `control/coordination/{pending,completed}/…`, `control/task-native/…` | Controller | durable Matrix delivery queue and native-operation idempotency ledger (`agentteams-controller/internal/server/coordination_outbox.go`; `agentteams-controller/internal/server/task_native_operation.go`) |
+| `enterprise/state.json` | Controller (enterprise API, opt-in) | Single enterprise state document (organization, policies, endpoints, cloud registries, autoscale policy) written with ETag conditional PUT (`agentteams-controller/internal/enterprise/store.go`). Temporary non-CRD model; see `docs/design/enterprise.md`. |
+| `enterprise/secrets/<ref>.json` | Controller (enterprise API, opt-in) | Write-only Endpoint Worker invocation keys referenced by `enterprise/state.json` (`agentteams-controller/internal/enterprise/secrets.go`). |
 
 ## 3. Controller resources
+
+Enterprise API state (opt-in, `AGENTTEAMS_ENTERPRISE_ENABLED=1`) is stored in the object-storage prefix table above rather than in the kine database or CRDs. It is a single-document, ETag-conditional-write model with no schema watch/reconcile; include `enterprise/` in bucket backups and migrations, and see `docs/design/enterprise.md` for the migration plan.
 
 The embedded Controller stores its [kine database](../../agentteams-controller/internal/store/kine.go)
 at `<DataDir>/agentteams.db`. The default directory is
@@ -63,6 +67,7 @@ live status or replace a database or cluster backup.
 | Failure | What to restore or check |
 |---|---|
 | Bucket loss | Restore the bucket, including task metadata, artifacts and delivery records from a consistent point. Verify references and pending work before restarting writers. |
+| Enterprise state loss | When the enterprise API is enabled, restore `enterprise/state.json` **and** `enterprise/secrets/` together from the same bucket point; a state document with missing secret objects breaks Worker invocation key lookup. |
 | Embedded volume loss | Restore the Controller database and any other services sharing that volume. Check the actual mounts before assuming MinIO or Matrix data survived. |
 | Cluster resource loss | Recover resources and their backing secrets from the cluster backup. Verify identities against the object keys before reconciling. |
 | Manager or Worker replacement | Restore local-only files from the corresponding volume, refresh credential bindings and check the mirrored workspace. |

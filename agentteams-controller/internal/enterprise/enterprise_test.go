@@ -33,11 +33,15 @@ func testService(t *testing.T, objects ...client.Object) (*Service, client.Clien
 	t.Helper()
 	k8s := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).Build()
 	cfg := Config{
-		Enabled:       true,
-		WeComEnabled:  true,
-		WeComMock:     true,
-		MatrixDomain:  "test.local",
-		DashboardBase: "/dashboard",
+		Enabled:          true,
+		MockMode:         true,
+		WeComEnabled:     true,
+		WeComMock:        true,
+		MCPEnabled:       true,
+		CloudEnabled:     true,
+		AutoscaleEnabled: true,
+		MatrixDomain:     "test.local",
+		DashboardBase:    "/dashboard",
 		Targets: map[string]TargetConfig{
 			"remote-a":   {Kind: "remote", URL: "http://127.0.0.1:1/never", Token: "remote-secret"},
 			"mock-image": {Kind: "managed", Image: "registry.example/agent@sha256:abc123"},
@@ -90,13 +94,13 @@ func TestOrganizationSyncAndLoginSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	var human v1beta1.Human
-	if err := k8s.Get(ctx, client.ObjectKey{Name: "wecom-wecom-admin", Namespace: "default"}, &human); err != nil {
+	if err := k8s.Get(ctx, client.ObjectKey{Name: "wecom-wecom-admin-4d98f6", Namespace: "default"}, &human); err != nil {
 		t.Fatal(err)
 	}
 	if human.Spec.PermissionLevel != 1 || human.Spec.DisplayName != "系统管理员" {
 		t.Fatalf("unexpected admin human: %+v", human.Spec)
 	}
-	if err := k8s.Get(ctx, client.ObjectKey{Name: "wecom-lin", Namespace: "default"}, &human); err != nil {
+	if err := k8s.Get(ctx, client.ObjectKey{Name: "wecom-lin-2f48b8", Namespace: "default"}, &human); err != nil {
 		t.Fatal(err)
 	}
 	if human.Spec.PermissionLevel != 2 || len(human.Spec.AccessibleTeams) != 1 || human.Spec.AccessibleTeams[0] != "ops" {
@@ -124,7 +128,7 @@ func TestOrganizationSyncAndLoginSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if payload["name"] != "wecom-wecom-admin" || payload["permissionLevel"] != 1 {
+	if payload["name"] != "wecom-wecom-admin-4d98f6" || payload["permissionLevel"] != 1 {
 		t.Fatalf("unexpected exchange payload: %+v", payload)
 	}
 	if _, _, err := svc.ExchangeTicket(ctx, ticket); err == nil {
@@ -137,7 +141,7 @@ func TestOrganizationSyncAndLoginSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if identity.Role != authpkg.RoleAdmin || identity.Username != "wecom-wecom-admin" || identity.HumanPermissionLevel != 1 {
+	if identity.Role != authpkg.RoleAdmin || identity.Username != "wecom-wecom-admin-4d98f6" || identity.HumanPermissionLevel != 1 {
 		t.Fatalf("unexpected identity: %+v", identity)
 	}
 
@@ -222,7 +226,7 @@ func TestOrganizationOffboardingRequiresConfirmation(t *testing.T) {
 	}
 	// The removed member's Human CR is deleted and the member is suspended.
 	var human v1beta1.Human
-	err = k8s.Get(ctx, client.ObjectKey{Name: "wecom-chen", Namespace: "default"}, &human)
+	err = k8s.Get(ctx, client.ObjectKey{Name: "wecom-chen-3abd72", Namespace: "default"}, &human)
 	if !apierrors.IsNotFound(err) {
 		t.Fatalf("expected deleted human for removed member, got %v", err)
 	}
@@ -248,7 +252,6 @@ func containsString(values []string, target string) bool {
 
 func TestEndpointLifecycleAndInvocation(t *testing.T) {
 	ctx := context.Background()
-	resetEndpointSemaphoresForTest()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer remote-secret" {
 			t.Errorf("missing upstream bearer: %q", r.Header.Get("Authorization"))
@@ -261,6 +264,7 @@ func TestEndpointLifecycleAndInvocation(t *testing.T) {
 	defer upstream.Close()
 	cfg := Config{
 		Enabled:      true,
+		MockMode:     true,
 		WeComEnabled: true,
 		WeComMock:    true,
 		MatrixDomain: "test.local",
@@ -346,11 +350,11 @@ func TestEndpointLifecycleAndInvocation(t *testing.T) {
 	}
 
 	// Department scope: department 2 member allowed, department 1 denied.
-	linCaller := &authpkg.CallerIdentity{Role: authpkg.RoleHuman, Username: "wecom-lin", HumanPermissionLevel: 2}
+	linCaller := &authpkg.CallerIdentity{Role: authpkg.RoleHuman, Username: "wecom-lin-2f48b8", HumanPermissionLevel: 2}
 	if _, code, err := svc.ChatCompletions(ctx, "support", []byte(`{"messages":[]}`), linCaller); code != http.StatusOK {
 		t.Fatalf("department member should be allowed: %d %v", code, err)
 	}
-	adminMember := &authpkg.CallerIdentity{Role: authpkg.RoleHuman, Username: "wecom-wecom-admin", HumanPermissionLevel: 1}
+	adminMember := &authpkg.CallerIdentity{Role: authpkg.RoleHuman, Username: "wecom-wecom-admin-4d98f6", HumanPermissionLevel: 1}
 	if _, code, err := svc.ChatCompletions(ctx, "support", []byte(`{"messages":[]}`), adminMember); code != http.StatusOK {
 		t.Fatalf("level 1 member is admin: %d %v", code, err)
 	}
@@ -405,8 +409,16 @@ func TestEndpointLifecycleAndInvocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	state, _ = svc.store.Load(ctx)
-	if state.Endpoints["support"].Versions[len(state.Endpoints["support"].Versions)-1].WorkerKey != "wk" {
-		t.Fatal("worker key not stored")
+	if state.Endpoints["support"].Versions[len(state.Endpoints["support"].Versions)-1].WorkerKeyRef == "" {
+		t.Fatal("worker key ref not stored")
+	}
+	rawState, _ := json.Marshal(state)
+	if strings.Contains(string(rawState), "\"wk\"") || strings.Contains(string(rawState), ":\"wk\"") {
+		t.Fatalf("worker key leaked into state document: %s", rawState)
+	}
+	secret, err := svc.Secrets.Get(ctx, state.Endpoints["support"].Versions[len(state.Endpoints["support"].Versions)-1].WorkerKeyRef)
+	if err != nil || secret != "wk" {
+		t.Fatalf("worker key not stored in secret store: %q %v", secret, err)
 	}
 	// GET view must never leak worker keys or key hashes.
 	adminView, err := svc.ListEndpoints(ctx, adminCaller)
@@ -703,7 +715,7 @@ func TestWeComHTTPHandshake(t *testing.T) {
 	for _, c := range cookies {
 		if c.Name == "__Host-at-wecom-ticket" {
 			ticket = c.Value
-			if !c.HttpOnly || !c.Secure {
+			if !c.HttpOnly || !c.Secure || c.MaxAge != 300 || ticketCookieMaxAge != 300 {
 				t.Fatalf("ticket cookie flags: %+v", c)
 			}
 		}
@@ -728,7 +740,7 @@ func TestWeComHTTPHandshake(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.Name != "wecom-lin" || payload.PermissionLevel != 2 || len(payload.Teams) != 1 || payload.MatrixUserID != "@wecom-lin:test.local" {
+	if payload.Name != "wecom-lin-2f48b8" || payload.PermissionLevel != 2 || len(payload.Teams) != 1 || payload.MatrixUserID != "@wecom-lin-2f48b8:test.local" {
 		t.Fatalf("unexpected exchange payload: %+v", payload)
 	}
 
@@ -805,7 +817,7 @@ func TestOffboardedMemberSessionIsRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	var human v1beta1.Human
-	if err := k8s.Get(ctx, client.ObjectKey{Name: "wecom-wecom-admin", Namespace: "default"}, &human); !apierrors.IsNotFound(err) {
+	if err := k8s.Get(ctx, client.ObjectKey{Name: "wecom-wecom-admin-4d98f6", Namespace: "default"}, &human); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected offboarded Human CR to be deleted, got %v", err)
 	}
 	if _, err := svc.Authenticate(ctx, token); err == nil {
@@ -841,7 +853,7 @@ func TestOffboardedMemberSessionIsRejected(t *testing.T) {
 	if _, err := svc.Authenticate(ctx, linToken); err != nil {
 		t.Fatalf("expected active lin session: %v", err)
 	}
-	if err := k8s.Delete(ctx, &v1beta1.Human{ObjectMeta: metav1.ObjectMeta{Name: "wecom-lin", Namespace: "default"}}); err != nil {
+	if err := k8s.Delete(ctx, &v1beta1.Human{ObjectMeta: metav1.ObjectMeta{Name: "wecom-lin-2f48b8", Namespace: "default"}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.Authenticate(ctx, linToken); err == nil {
@@ -871,7 +883,6 @@ func TestControllerAdminAPITokenKeepsAdminRole(t *testing.T) {
 
 func TestEndpointPublishHealthPreflight(t *testing.T) {
 	ctx := context.Background()
-	resetEndpointSemaphoresForTest()
 	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	deadURL := dead.URL + "/v1/chat/completions"
 	dead.Close()
@@ -927,7 +938,6 @@ func TestEndpointPublishHealthPreflight(t *testing.T) {
 
 func TestAutoscaleReportsActiveRequests(t *testing.T) {
 	ctx := context.Background()
-	resetEndpointSemaphoresForTest()
 	started := make(chan struct{})
 	release := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

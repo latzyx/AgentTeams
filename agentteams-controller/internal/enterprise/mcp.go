@@ -75,7 +75,7 @@ func (s *Service) mcpServerNames(ctx context.Context) ([]string, error) {
 
 // MCPPolicies returns the current per-worker MCP tool grants.
 func (s *Service) MCPPolicies(ctx context.Context) ([]ToolPolicy, error) {
-	state, err := s.store.Load(ctx)
+	state, err := s.cachedState(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +185,7 @@ func (s *Service) MCPGrant(ctx context.Context, server, worker, revision string,
 	} else {
 		state.Policies[index] = policy
 	}
-	if err := s.store.Save(ctx, state); err != nil {
+	if err := s.saveState(ctx, state); err != nil {
 		return nil, err
 	}
 	return &policy, nil

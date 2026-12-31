@@ -7,8 +7,10 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"strings"
@@ -37,19 +39,16 @@ func errorf(status int, format string, args ...any) error {
 	return &Error{Status: status, Message: fmt.Sprintf(format, args...)}
 }
 
-var _ = refreshCookie
-var _ = stateCleanupAt
-
 // RoleEndpointKey marks a caller authenticated by an Endpoint invocation key.
 const RoleEndpointKey = "endpoint-key"
 
 const (
-	sessionTTL     = 12 * time.Hour
-	apiTokenTTL    = 30 * time.Minute
-	ticketTTL      = 5 * time.Minute
-	loginStateTTL  = 10 * time.Minute
-	refreshCookie  = 120
-	stateCleanupAt = 1000
+	sessionTTL         = 12 * time.Hour
+	apiTokenTTL        = 30 * time.Minute
+	ticketTTL          = 5 * time.Minute
+	loginStateTTL      = 10 * time.Minute
+	ticketCookieMaxAge = int(ticketTTL / time.Second)
+	stateCacheTTL      = 2 * time.Second
 )
 
 // Session is one enterprise Login session (browser) or derived API token.
@@ -110,20 +109,44 @@ type Service struct {
 	MatrixToken func(ctx context.Context, username string) (string, error)
 
 	// WorkerEndpoint resolves the chat-completions URL of a managed Worker.
-	// nil disables live worker forwarding.
+	// nil disables live worker forwarding. Kept as a convenience for local
+	// adapters; deployments should inject WorkerInvoker.
 	WorkerEndpoint func(ctx context.Context, name string) (string, error)
 
-	// Scaler reports the current worker replica count for /autoscale. NewService
-	// installs the Kubernetes cluster scaler when a client is available and the
-	// deterministic local scaler otherwise; deployments may override it.
-	Scaler Scaler
+	// WorkerInvoker is the adapter that forwards chat-completions to a
+	// published Worker. When nil a default HTTP adapter built from
+	// WorkerEndpoint, Secrets and httpClient is used.
+	WorkerInvoker WorkerInvoker
 
-	mu          sync.Mutex          // guards in-memory sessions, tickets and login states
-	stateMu     sync.Mutex          // serializes state load/modify/save operations
-	sessions    map[string]*Session // token -> session
-	byID        map[string]*Session // id -> session
-	tickets     map[string]*loginTicket
-	loginStates map[string]time.Time
+	// Secrets stores write-only material (endpoint Worker invocation keys)
+	// outside the enterprise state document.
+	Secrets SecretStore
+
+	// DeactivateHuman is invoked when directory sync removes (offboards) a
+	// member; the app wires it to the identity source's EnsureDeactivated
+	// so the Matrix account is disabled and its tokens revoked.
+	DeactivateHuman func(ctx context.Context, humanName string) error
+
+	// Cloud is the cloud-provider adapter (see CloudProvider).
+	Cloud CloudProvider
+
+	// WorkerCounter reports the current Worker replica count for /autoscale.
+	// NewService installs the Kubernetes cluster counter when a client is
+	// available and the deterministic local counter otherwise; deployments
+	// may override it. It is observation-only.
+	WorkerCounter WorkerCounter
+
+	mu            sync.Mutex // guards in-memory sessions, tickets and login states
+	stateMu       sync.Mutex // serializes state load/modify/save operations
+	semMu         sync.Mutex // guards per-endpoint concurrency gates
+	semMap        map[string]chan struct{}
+	stateCacheMu  sync.RWMutex
+	stateCache    *State
+	stateCacheExp time.Time
+	sessions      map[string]*Session // token -> session
+	byID          map[string]*Session // id -> session
+	tickets       map[string]*loginTicket
+	loginStates   map[string]time.Time
 }
 
 // NewService constructs the enterprise service.
@@ -131,9 +154,9 @@ func NewService(cfg Config, store Store, k8s client.Client, namespace, controlle
 	if store == nil {
 		store = NewMemoryStore()
 	}
-	var scaler Scaler = localScaler{}
+	var counter WorkerCounter = localWorkerCounter{}
 	if k8s != nil {
-		scaler = clusterScaler{client: k8s, namespace: namespace}
+		counter = clusterWorkerCounter{client: k8s, namespace: namespace}
 	}
 	return &Service{
 		cfg:            cfg,
@@ -143,12 +166,77 @@ func NewService(cfg Config, store Store, k8s client.Client, namespace, controlle
 		controllerName: controllerName,
 		dir:            NewDirectory(cfg),
 		httpClient:     &http.Client{Timeout: 60 * time.Second},
+		Secrets:        NewMemorySecretStore(),
+		Cloud:          mockCloudProvider{},
+		WorkerCounter:  counter,
+		semMap:         map[string]chan struct{}{},
 		sessions:       map[string]*Session{},
 		byID:           map[string]*Session{},
 		tickets:        map[string]*loginTicket{},
 		loginStates:    map[string]time.Time{},
-		Scaler:         scaler,
 	}
+}
+
+// ---------- State cache ----------
+
+// cachedState returns a read-only state snapshot backed by an in-process
+// short-TTL cache, so request paths (notably chat completions and endpoint
+// key authentication) do not hit object storage on every call. Callers must
+// not mutate the returned State. Write paths use store.Load under stateMu and
+// publish a fresh copy here after a successful Save.
+func (s *Service) cachedState(ctx context.Context) (*State, error) {
+	s.stateCacheMu.RLock()
+	if s.stateCache != nil && time.Now().Before(s.stateCacheExp) {
+		st := s.stateCache
+		s.stateCacheMu.RUnlock()
+		return st, nil
+	}
+	s.stateCacheMu.RUnlock()
+	st, err := s.store.Load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.stateCacheMu.Lock()
+	s.stateCache = cloneState(st)
+	s.stateCacheExp = time.Now().Add(stateCacheTTL)
+	s.stateCacheMu.Unlock()
+	return st, nil
+}
+
+// updateStateCache publishes an immutable copy of state as the cached
+// snapshot. Callers may keep mutating state safely afterwards.
+func (s *Service) updateStateCache(state *State) {
+	cp := cloneState(state)
+	s.stateCacheMu.Lock()
+	s.stateCache = cp
+	s.stateCacheExp = time.Now().Add(stateCacheTTL)
+	s.stateCacheMu.Unlock()
+}
+
+func (s *Service) saveState(ctx context.Context, state *State) error {
+	if err := s.store.Save(ctx, state); err != nil {
+		return err
+	}
+	s.updateStateCache(state)
+	return nil
+}
+
+func cloneState(state *State) *State {
+	if state == nil {
+		return nil
+	}
+	out := newState()
+	raw, err := json.Marshal(state)
+	if err != nil {
+		return nil
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return nil
+	}
+	out.ensure()
+	out.etag = state.etag
+	out.persisted = state.persisted
+	return out
 }
 
 func (s *Service) Config() Config { return s.cfg }
@@ -392,6 +480,9 @@ func (s *Service) revokeSessionLocked(id string) bool {
 
 // Logout revokes the enterprise session that owns rawToken.
 func (s *Service) Logout(rawToken string) bool {
+	if !strings.HasPrefix(rawToken, "ates_") {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cleanupLocked(time.Now())
@@ -407,7 +498,7 @@ func (s *Service) Logout(rawToken string) bool {
 // Authenticate implements auth.Authenticator for enterprise session tokens
 // (ates_) and Endpoint invocation keys (atk_).
 func (s *Service) Authenticate(ctx context.Context, token string) (*authpkg.CallerIdentity, error) {
-	if strings.HasPrefix(token, "atep_") || strings.HasPrefix(token, "atk_") {
+	if strings.HasPrefix(token, "atk_") {
 		return s.authenticateEndpointKey(ctx, token)
 	}
 	if !strings.HasPrefix(token, "ates_") {
@@ -421,13 +512,16 @@ func (s *Service) Authenticate(ctx context.Context, token string) (*authpkg.Call
 }
 
 func (s *Service) authenticateEndpointKey(ctx context.Context, token string) (*authpkg.CallerIdentity, error) {
-	state, err := s.store.Load(ctx)
+	state, err := s.cachedState(ctx)
 	if err != nil {
 		return nil, err
 	}
 	hash := hashToken(token)
 	now := time.Now()
-	for _, ep := range state.Endpoints {
+	for name, ep := range state.Endpoints {
+		if ep == nil {
+			continue
+		}
 		for _, key := range ep.Keys {
 			if subtle.ConstantTimeCompare([]byte(key.Hash), []byte(hash)) != 1 {
 				continue
@@ -435,7 +529,7 @@ func (s *Service) authenticateEndpointKey(ctx context.Context, token string) (*a
 			if exp, err := time.Parse(time.RFC3339, key.Expires); err != nil || !now.Before(exp) {
 				return nil, errors.New("endpoint key expired")
 			}
-			return &authpkg.CallerIdentity{Role: RoleEndpointKey, Username: key.ID}, nil
+			return &authpkg.CallerIdentity{Role: RoleEndpointKey, Username: key.ID, EndpointName: name}, nil
 		}
 	}
 	return nil, errors.New("invalid endpoint key")
@@ -523,9 +617,6 @@ func (s *Service) revokeSessionsForUser(userName string) {
 	}
 }
 
-// SessionForToken exposes the internal session for the matrix proxy.
-func (s *Service) SessionForToken(token string) *Session { return s.sessionByToken(token) }
-
 // MatrixSession resolves a live enterprise session for the Matrix proxy and
 // re-checks its Human binding, so offboarded or removed members lose proxy
 // access immediately just like Authenticate.
@@ -597,7 +688,7 @@ func (s *Service) CompleteLogin(ctx context.Context, code string) (string, error
 	if err != nil {
 		return "", err
 	}
-	state, err := s.store.Load(ctx)
+	state, err := s.cachedState(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -652,10 +743,13 @@ func (s *Service) ExchangeTicket(ctx context.Context, ticket string) (map[string
 	matrixToken := ""
 	if s.MatrixToken != nil {
 		tokenCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if token, err := s.MatrixToken(tokenCtx, cp.UserName); err == nil {
-			matrixToken = token
-		}
+		token, err := s.MatrixToken(tokenCtx, cp.UserName)
 		cancel()
+		if err == nil {
+			matrixToken = token
+		} else {
+			log.Printf("[enterprise] obtain Matrix token for human %q failed: %v", cp.UserName, err)
+		}
 	}
 	session := s.createBrowserSession(cp.UserName, cp.DisplayName, cp.MatrixUserID, cp.PermissionLevel, cp.Teams, cp.Workers, matrixToken)
 	teams := cp.Teams
@@ -670,9 +764,4 @@ func (s *Service) ExchangeTicket(ctx context.Context, ticket string) (map[string
 		"teams":           teams,
 	}
 	return payload, session, nil
-}
-
-// LoginPayloadForTicket is a test helper alias kept unexported in tests.
-func newTicketForTest(userName, displayName, matrixUserID string, level int, teams, workers []string) *loginTicket {
-	return &loginTicket{UserName: userName, DisplayName: displayName, MatrixUserID: matrixUserID, PermissionLevel: level, Teams: teams, Workers: workers, Expires: time.Now().Add(ticketTTL)}
 }

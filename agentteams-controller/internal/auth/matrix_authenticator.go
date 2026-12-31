@@ -267,14 +267,18 @@ func NewCompositeAuthenticator(authenticators ...Authenticator) *CompositeAuthen
 
 // Authenticate tries each underlying authenticator until one succeeds.
 func (c *CompositeAuthenticator) Authenticate(ctx context.Context, token string) (*CallerIdentity, error) {
-	// Only a previously verified Matrix identity can skip the SA probe.
-	// Resolve current permissions even on a cache hit.
-	if len(c.authenticators) == 2 {
-		_, sa := c.authenticators[0].(*TokenReviewAuthenticator)
-		if matrix, ok := c.authenticators[1].(*MatrixTokenAuthenticator); sa && ok {
-			if cached := matrix.getFromCache(sha256.Sum256([]byte(token))); cached != nil {
-				return matrix.resolveHuman(ctx, cached.userID)
-			}
+	// A previously verified Matrix identity can skip the SA probe. This must
+	// not depend on the number or order of authenticators: look the Matrix
+	// authenticator up by type and short-circuit on a cache hit. Resolve
+	// current permissions even on a cache hit.
+	key := sha256.Sum256([]byte(token))
+	for _, a := range c.authenticators {
+		matrix, ok := a.(*MatrixTokenAuthenticator)
+		if !ok || matrix == nil {
+			continue
+		}
+		if cached := matrix.getFromCache(key); cached != nil {
+			return matrix.resolveHuman(ctx, cached.userID)
 		}
 	}
 	var lastErr error

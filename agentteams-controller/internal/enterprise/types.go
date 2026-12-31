@@ -70,8 +70,9 @@ type EndpointVersion struct {
 	Note      string `json:"note,omitempty"`
 	Image     string `json:"image,omitempty"`
 	CreatedAt string `json:"createdAt"`
-	// WorkerKey is write-only: stored for callers, never echoed by GET.
-	WorkerKey string `json:"workerKey,omitempty"`
+	// WorkerKeyRef references the Worker invocation key in the secret store;
+	// the key material itself is never persisted in the state document.
+	WorkerKeyRef string `json:"workerKeyRef,omitempty"`
 }
 
 // EndpointKey is one issued caller key. Only its hash is persisted.
@@ -176,9 +177,14 @@ type State struct {
 
 // Resources is the GET /resources payload used by the dashboard forms.
 type Resources struct {
-	Teams               []string          `json:"teams"`
-	Workers             []WorkerResource  `json:"workers"`
-	Targets             map[string]string `json:"targets"`
+	Teams   []string          `json:"teams"`
+	Workers []WorkerResource  `json:"workers"`
+	Targets map[string]string `json:"targets"`
+	// DeployTargets holds only remote/managed deployment targets and
+	// MCPServers lists MCP server names separately, avoiding the implicit
+	// mixed-name contract of Targets (kept for dashboard compatibility).
+	DeployTargets       map[string]string `json:"deployTargets"`
+	MCPServers          []string          `json:"mcpServers"`
 	WeCom               bool              `json:"wecom"`
 	SyncIntervalSeconds int               `json:"syncIntervalSeconds"`
 }

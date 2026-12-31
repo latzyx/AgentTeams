@@ -2,6 +2,7 @@ package enterprise
 
 import (
 	"encoding/json"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -20,9 +21,15 @@ type TargetConfig struct {
 
 // Config holds the enterprise-subscription settings. All external dependencies
 // (WeCom IdP/directory, VPC, remote agents, managed images) are configurable
-// and have local mock implementations so the service can run offline.
+// and have local mock implementations so the service can run offline in an
+// explicit mock mode (AGENTTEAMS_ENTERPRISE_MOCK=1).
 type Config struct {
+	// Enabled gates the whole enterprise API surface. It is off by default.
 	Enabled bool
+	// MockMode explicitly enables local mock IdP/directory and mock fallbacks
+	// (Matrix offline state, mock chat responses). It must never be enabled
+	// in production deployments and is required for WeComMock.
+	MockMode bool
 
 	WeComEnabled   bool
 	WeComMock      bool
@@ -30,37 +37,59 @@ type Config struct {
 	WeComAgentID   string
 	WeComSecret    string
 	WeComAPIBase   string
+	WeComOAuthBase string
+	WeComRootDept  int
 	WeComRedirect  string
 	MatrixDomain   string
 	MatrixServer   string
 	DashboardBase  string
 	SyncInterval   int
 	Targets        map[string]TargetConfig
-	ContainerPref  string
-	ResourcePrefix string
+
+	// Experimental capability flags. All are off by default; see
+	// docs/design/enterprise.md for their exact implementation status.
+	MCPEnabled       bool
+	CloudEnabled     bool
+	AutoscaleEnabled bool
 }
 
 // LoadConfig reads enterprise settings from the environment.
 //
 // Environment variables:
 //
-//	AGENTTEAMS_ENTERPRISE_TARGETS   JSON map of target name -> TargetConfig
-//	AGENTTEAMS_WECOM_MOCK=1         local mock IdP/directory (no WeCom account needed)
-//	AGENTTEAMS_WECOM_ENABLED=false  explicitly disable WeCom even when credentials exist
+//	AGENTTEAMS_ENTERPRISE_ENABLED=1        enable the enterprise API (default off)
+//	AGENTTEAMS_ENTERPRISE_MOCK=1           explicit local mock mode (dev/tests only)
+//	AGENTTEAMS_WECOM_MOCK=1                local mock IdP/directory (requires ENTERPRISE_MOCK)
+//	AGENTTEAMS_WECOM_ENABLED=false         explicitly disable WeCom even when credentials exist
 //	AGENTTEAMS_WECOM_CORP_ID / _AGENT_ID / _SECRET
-//	AGENTTEAMS_WECOM_API_BASE       WeCom API base (default https://qyapi.weixin.qq.com)
-//	AGENTTEAMS_WECOM_REDIRECT_URL   explicit OAuth callback URL (behind a proxy)
-//	AGENTTEAMS_ENTERPRISE_DASHBOARD_URL  dashboard base path (default /dashboard)
-//	AGENTTEAMS_WECOM_SYNC_INTERVAL_SECONDS  automatic directory sync cadence (0 = manual)
+//	AGENTTEAMS_WECOM_API_BASE              WeCom API base (default https://qyapi.weixin.qq.com)
+//	AGENTTEAMS_WECOM_OAUTH_BASE            WeCom OAuth authorize base (default https://open.weixin.qq.com)
+//	AGENTTEAMS_WECOM_ROOT_DEPARTMENT       directory root department id (default 1)
+//	AGENTTEAMS_WECOM_REDIRECT_URL          explicit OAuth callback URL (behind a proxy)
+//	AGENTTEAMS_ENTERPRISE_DASHBOARD_URL    dashboard base path (default /dashboard)
+//	AGENTTEAMS_WECOM_SYNC_INTERVAL_SECONDS automatic directory sync cadence (0 = manual)
+//	AGENTTEAMS_ENTERPRISE_TARGETS          JSON map target name -> TargetConfig
+//	AGENTTEAMS_ENTERPRISE_MCP_ENABLED       experimental MCP tool-policy registry
+//	AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED     experimental cloud/VPC/remote/image registry
+//	AGENTTEAMS_ENTERPRISE_AUTOSCALE_ENABLED experimental autoscale policy/reporting
 func LoadConfig() Config {
-	mock := envBool("AGENTTEAMS_WECOM_MOCK")
+	mockMode := envBool("AGENTTEAMS_ENTERPRISE_MOCK")
 	corp := strings.TrimSpace(os.Getenv("AGENTTEAMS_WECOM_CORP_ID"))
 	agent := strings.TrimSpace(os.Getenv("AGENTTEAMS_WECOM_AGENT_ID"))
 	secret := strings.TrimSpace(os.Getenv("AGENTTEAMS_WECOM_SECRET"))
-	wecom := mock || (corp != "" && agent != "" && secret != "")
+	if mockMode && (corp != "" || agent != "" || secret != "") {
+		log.Printf("[enterprise] AGENTTEAMS_ENTERPRISE_MOCK ignored: real WeCom credentials are configured")
+		mockMode = false
+	}
+	mockRequested := envBool("AGENTTEAMS_WECOM_MOCK")
+	if mockRequested && !mockMode {
+		log.Printf("[enterprise] AGENTTEAMS_WECOM_MOCK=1 ignored: set AGENTTEAMS_ENTERPRISE_MOCK=1 without real credentials to enable explicit mock mode")
+	}
+	wecomMock := mockRequested && mockMode
+	wecom := wecomMock || (corp != "" && agent != "" && secret != "")
 	if raw := strings.TrimSpace(os.Getenv("AGENTTEAMS_WECOM_ENABLED")); raw != "" {
 		if v, err := strconv.ParseBool(raw); err == nil {
-			wecom = v && (mock || (corp != "" && agent != "" && secret != ""))
+			wecom = v && (wecomMock || (corp != "" && agent != "" && secret != ""))
 		}
 	}
 	dashboard := firstNonEmpty(
@@ -76,20 +105,25 @@ func LoadConfig() Config {
 		_ = json.Unmarshal([]byte(raw), &targets)
 	}
 	return Config{
-		Enabled:       true,
-		WeComEnabled:  wecom,
-		WeComMock:     mock,
-		WeComCorpID:   corp,
-		WeComAgentID:  agent,
-		WeComSecret:   secret,
-		WeComAPIBase:  firstNonEmpty(os.Getenv("AGENTTEAMS_WECOM_API_BASE"), "https://qyapi.weixin.qq.com"),
-		WeComRedirect: strings.TrimSpace(os.Getenv("AGENTTEAMS_WECOM_REDIRECT_URL")),
-		MatrixDomain:  firstNonEmpty(os.Getenv("AGENTTEAMS_MATRIX_DOMAIN"), "matrix-local.agentteams.io:8080"),
-		MatrixServer:  firstNonEmpty(os.Getenv("AGENTTEAMS_MATRIX_URL"), "http://matrix-local.agentteams.io:8080"),
-		DashboardBase: strings.TrimRight(dashboard, "/"),
-		SyncInterval:  envInt("AGENTTEAMS_WECOM_SYNC_INTERVAL_SECONDS", 0),
-		Targets:       targets,
-		ContainerPref: os.Getenv("AGENTTEAMS_PROXY_CONTAINER_PREFIX"),
+		Enabled:          envBool("AGENTTEAMS_ENTERPRISE_ENABLED"),
+		MockMode:         mockMode,
+		WeComEnabled:     wecom,
+		WeComMock:        wecomMock,
+		WeComCorpID:      corp,
+		WeComAgentID:     agent,
+		WeComSecret:      secret,
+		WeComAPIBase:     firstNonEmpty(os.Getenv("AGENTTEAMS_WECOM_API_BASE"), "https://qyapi.weixin.qq.com"),
+		WeComOAuthBase:   firstNonEmpty(os.Getenv("AGENTTEAMS_WECOM_OAUTH_BASE"), "https://open.weixin.qq.com"),
+		WeComRootDept:    envInt("AGENTTEAMS_WECOM_ROOT_DEPARTMENT", 1),
+		WeComRedirect:    strings.TrimSpace(os.Getenv("AGENTTEAMS_WECOM_REDIRECT_URL")),
+		MatrixDomain:     firstNonEmpty(os.Getenv("AGENTTEAMS_MATRIX_DOMAIN"), "matrix-local.agentteams.io:8080"),
+		MatrixServer:     firstNonEmpty(os.Getenv("AGENTTEAMS_MATRIX_URL"), "http://matrix-local.agentteams.io:8080"),
+		DashboardBase:    strings.TrimRight(dashboard, "/"),
+		SyncInterval:     envInt("AGENTTEAMS_WECOM_SYNC_INTERVAL_SECONDS", 0),
+		Targets:          targets,
+		MCPEnabled:       envBool("AGENTTEAMS_ENTERPRISE_MCP_ENABLED"),
+		CloudEnabled:     envBool("AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED"),
+		AutoscaleEnabled: envBool("AGENTTEAMS_ENTERPRISE_AUTOSCALE_ENABLED"),
 	}
 }
 

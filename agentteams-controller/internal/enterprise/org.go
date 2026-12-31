@@ -18,9 +18,7 @@ import (
 
 // Organization returns the current synced directory state.
 func (s *Service) Organization(ctx context.Context) (*Organization, error) {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	state, err := s.store.Load(ctx)
+	state, err := s.cachedState(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -40,11 +38,11 @@ func (s *Service) Organization(ctx context.Context) (*Organization, error) {
 }
 
 // Preview computes the organization diff for the supplied rules without
-// changing any resource. rules == nil means "keep current rules".
+// changing any resource. rules == nil means "keep current rules". The WeCom
+// directory read happens outside stateMu so chat/endpoint traffic is not
+// blocked by directory I/O.
 func (s *Service) Preview(ctx context.Context, rules *[]Rule) (*Plan, error) {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	state, err := s.store.Load(ctx)
+	state, err := s.cachedState(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -56,14 +54,14 @@ func (s *Service) Preview(ctx context.Context, rules *[]Rule) (*Plan, error) {
 }
 
 // Sync validates the preview revision and applies the plan to Human CRs.
+// Directory reads and K8s CR writes happen outside stateMu; only the short
+// state-document load/merge/save sections hold stateMu.
 func (s *Service) Sync(ctx context.Context, revision string, rules *[]Rule, confirmOffboarding bool) (*Plan, error) {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	state, err := s.store.Load(ctx)
+	snapshot, err := s.cachedState(ctx)
 	if err != nil {
 		return nil, err
 	}
-	plan, members, err := s.buildPlan(ctx, state, rules)
+	plan, members, err := s.buildPlan(ctx, snapshot, rules)
 	if err != nil {
 		return nil, err
 	}
@@ -77,17 +75,37 @@ func (s *Service) Sync(ctx context.Context, revision string, rules *[]Rule, conf
 		return nil, errorf(http.StatusBadRequest, "需要确认停用离职或不再可见的账号")
 	}
 	effectiveRules := plan.Rules
+
+	// Short locked section: mark the sync in progress against fresh state.
+	s.stateMu.Lock()
+	state, err := s.store.Load(ctx)
+	if err != nil {
+		s.stateMu.Unlock()
+		return nil, err
+	}
+	if state.Revision != snapshot.Revision {
+		s.stateMu.Unlock()
+		return nil, errorf(http.StatusConflict, "组织架构已变化，请重新预览")
+	}
 	state.Incomplete = true
 	state.PendingRules = effectiveRules
 	state.SyncNotice = ""
-	if err := s.store.Save(ctx, state); err != nil {
+	if err := s.saveState(ctx, state); err != nil {
+		s.stateMu.Unlock()
 		return nil, err
 	}
+	s.stateMu.Unlock()
+
+	// External I/O (K8s Human CR create/update/delete) outside stateMu.
 	if err := s.applyPlan(ctx, plan); err != nil {
-		state.Incomplete = true
-		state.PendingRules = effectiveRules
-		state.SyncNotice = "上次同步尚未完成：" + err.Error()
-		_ = s.store.Save(ctx, state)
+		s.stateMu.Lock()
+		if latest, loadErr := s.store.Load(ctx); loadErr == nil {
+			latest.Incomplete = true
+			latest.PendingRules = effectiveRules
+			latest.SyncNotice = "上次同步尚未完成：" + err.Error()
+			_ = s.saveState(ctx, latest)
+		}
+		s.stateMu.Unlock()
 		return nil, errorf(http.StatusInternalServerError, "同步未完成：%v", err)
 	}
 	// Offboarded/suspended members lose every existing session immediately.
@@ -103,6 +121,12 @@ func (s *Service) Sync(ctx context.Context, revision string, rules *[]Rule, conf
 			members[i].Phase = "Suspended"
 		}
 	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	state, err = s.store.Load(ctx)
+	if err != nil {
+		return nil, err
+	}
 	state.Departments = plan.Departments
 	state.Members = members
 	state.Rules = effectiveRules
@@ -111,7 +135,7 @@ func (s *Service) Sync(ctx context.Context, revision string, rules *[]Rule, conf
 	state.PendingRules = nil
 	state.SyncNotice = ""
 	state.Revision = plan.Revision
-	if err := s.store.Save(ctx, state); err != nil {
+	if err := s.saveState(ctx, state); err != nil {
 		return nil, err
 	}
 	return plan, nil
@@ -141,6 +165,10 @@ func (s *Service) upsertHuman(ctx context.Context, m Member) error {
 	if level < 1 || level > 3 {
 		level = 3
 	}
+	// Synced directory members are external SSO identities: set
+	// spec.identitySource so HumanReconciler's external_sso handler derives
+	// their Matrix identity and never assigns an initial password.
+	identitySource := &v1beta1.IdentitySourceSpec{Issuer: "wecom", Subject: m.UserID}
 	key := client.ObjectKey{Name: m.Human, Namespace: s.namespace}
 	for attempt := 0; attempt < 3; attempt++ {
 		var human v1beta1.Human
@@ -155,6 +183,7 @@ func (s *Service) upsertHuman(ctx context.Context, m Member) error {
 				PermissionLevel:   level,
 				AccessibleTeams:   append([]string(nil), m.Teams...),
 				AccessibleWorkers: append([]string(nil), m.Workers...),
+				IdentitySource:    identitySource,
 				Note:              "wecom:" + m.UserID,
 			}
 			if err := s.client.Create(ctx, &human); err != nil {
@@ -172,6 +201,7 @@ func (s *Service) upsertHuman(ctx context.Context, m Member) error {
 		human.Spec.PermissionLevel = level
 		human.Spec.AccessibleTeams = append([]string(nil), m.Teams...)
 		human.Spec.AccessibleWorkers = append([]string(nil), m.Workers...)
+		human.Spec.IdentitySource = identitySource
 		human.Spec.Note = "wecom:" + m.UserID
 		if err := s.client.Update(ctx, &human); err != nil {
 			if apierrors.IsConflict(err) {
@@ -195,6 +225,14 @@ func (s *Service) deleteHuman(ctx context.Context, name string) error {
 	}
 	if err != nil {
 		return err
+	}
+	// Deactivate through the identity source before removing the CR so the
+	// Matrix account itself is disabled and its tokens revoked even if the
+	// reconciler finalizer runs later (or not at all in tests).
+	if s.DeactivateHuman != nil {
+		if err := s.DeactivateHuman(ctx, name); err != nil {
+			return err
+		}
 	}
 	if err := s.client.Delete(ctx, &human); err != nil && !apierrors.IsNotFound(err) {
 		return err
@@ -440,11 +478,16 @@ func humanNameFor(userID string) string {
 	if name == "" {
 		name = "user"
 	}
-	name = "wecom-" + name
-	if len(name) > 63 {
-		name = strings.TrimRight(name[:63], "-")
+	// Append a short hash of the raw userId so distinct ids that sanitize to
+	// the same localpart (a_b vs a-b, case variants) never collide on one
+	// Human CR. Stay within the 63-char metadata.name limit.
+	sum := sha256.Sum256([]byte(userID))
+	suffix := hex.EncodeToString(sum[:3])
+	const maxBase = 63 - len("wecom-") - 1 - 6
+	if len(name) > maxBase {
+		name = strings.TrimRight(name[:maxBase], "-")
 	}
-	return name
+	return "wecom-" + name + "-" + suffix
 }
 
 func memberEqual(a, b Member) bool {
@@ -474,6 +517,8 @@ func (s *Service) Resources(ctx context.Context) (*Resources, error) {
 		Teams:               []string{},
 		Workers:             []WorkerResource{},
 		Targets:             map[string]string{},
+		DeployTargets:       map[string]string{},
+		MCPServers:          []string{},
 		WeCom:               s.WeComEnabled(),
 		SyncIntervalSeconds: s.cfg.SyncInterval,
 	}
@@ -503,24 +548,36 @@ func (s *Service) Resources(ctx context.Context) (*Resources, error) {
 	for name, target := range s.cfg.Targets {
 		if target.Kind == "managed" || target.Kind == "remote" {
 			out.Targets[name] = target.Kind
+			out.DeployTargets[name] = target.Kind
 		}
 	}
-	state, err := s.store.Load(ctx)
+	state, err := s.cachedState(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, agent := range state.RemoteAgents {
-		out.Targets[agent.Name] = "remote"
+		if _, exists := out.DeployTargets[agent.Name]; !exists {
+			out.Targets[agent.Name] = "remote"
+		}
+		out.DeployTargets[agent.Name] = "remote"
 	}
 	for _, image := range state.Images {
-		out.Targets[image.Name] = "managed"
+		if _, exists := out.DeployTargets[image.Name]; !exists {
+			out.Targets[image.Name] = "managed"
+		}
+		out.DeployTargets[image.Name] = "managed"
 	}
 	mcpNames, err := s.mcpServerNames(ctx)
 	if err != nil {
 		return nil, err
 	}
+	out.MCPServers = append(out.MCPServers, mcpNames...)
 	for _, name := range mcpNames {
-		out.Targets[name] = "mcp"
+		// Deployment targets win on a name collision; MCP servers are
+		// surfaced separately in MCPServers.
+		if _, exists := out.Targets[name]; !exists {
+			out.Targets[name] = "mcp"
+		}
 	}
 	return out, nil
 }
