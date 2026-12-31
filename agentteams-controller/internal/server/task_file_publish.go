@@ -15,6 +15,7 @@ import (
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/httputil"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/taskblob"
 )
 
@@ -200,6 +201,37 @@ func (h *TaskHandler) PublishTaskFile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 503, "conditional artifact storage required")
 			return
 		}
+		var storageLease *quota.Lease
+		if !exists && h.quota != nil && h.quota.Enabled() && data.Size > 0 {
+			subject := quota.Subject{Kind: quota.KindTeam, Name: team}
+			if team == "" {
+				subject = quota.Subject{Kind: quota.KindOrg, Name: h.quota.Config().Org}
+			}
+			lease, exceeded, qerr := h.quota.Acquire(r.Context(), quota.AcquireRequest{
+				Subject:   subject,
+				Team:      team,
+				Dimension: quota.DimTaskArtifactsBytes,
+				Quantity:  data.Size,
+				Source:    "control-plane",
+				Ref:       "artifact:" + artifact.ArtifactID,
+				Actor:     caller.Username,
+				Role:      caller.Role,
+			})
+			if qerr != nil {
+				writeQuotaFailure(w, qerr)
+				return
+			}
+			if exceeded != nil && exceeded.Hard {
+				writeQuotaExceeded(w, exceeded)
+				return
+			}
+			storageLease = lease
+			defer func() {
+				if storageLease != nil {
+					_ = storageLease.Release(context.Background())
+				}
+			}()
+		}
 		if !exists {
 			artifact.Sensitive = artifactSensitive(name, artifactMediaType(name), data.Sample)
 			if err := h.storeTaskBlob(r.Context(), path.Dir(key)+"/artifacts/"+digest, data); err != nil {
@@ -220,6 +252,15 @@ func (h *TaskHandler) PublishTaskFile(w http.ResponseWriter, r *http.Request) {
 			}
 			writeError(w, 503, "artifact registration unavailable; retry the same upload")
 			return
+		}
+		if storageLease != nil {
+			if err := storageLease.Commit(r.Context()); err != nil {
+				// The blob and task index are already durable; metering is
+				// retried by reconcile/manual adjustment rather than failing
+				// a committed write.
+				_ = err
+			}
+			storageLease = nil
 		}
 		httputil.WriteJSON(w, 200, artifact)
 		return

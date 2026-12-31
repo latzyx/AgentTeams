@@ -14,6 +14,7 @@ import (
 
 	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -583,7 +584,47 @@ func (s *Service) acquireEndpointSlot(name string, limit int) (func(), bool) {
 }
 
 // ChatCompletions serves POST /endpoints/{name}/v1/chat/completions.
-func (s *Service) ChatCompletions(ctx context.Context, name string, body []byte, caller *authpkg.CallerIdentity) ([]byte, int, error) {
+func (s *Service) ChatCompletions(ctx context.Context, name string, body []byte, caller *authpkg.CallerIdentity) (out []byte, outStatus int, outErr error) {
+	// Endpoint invocation quota: concurrency reservation + invocation metering.
+	if s.Quota != nil && s.Quota.Enabled() {
+		subject := quota.Subject{Kind: quota.KindEndpoint, Name: name}
+		lease, exceeded, qerr := s.Quota.Acquire(ctx, quota.AcquireRequest{
+			Subject:   subject,
+			Dimension: quota.DimEndpointRequests,
+			Quantity:  1,
+			Source:    "control-plane",
+			Ref:       "endpoint:" + name,
+			Actor:     callerName(caller),
+			Role:      callerRole(caller),
+			TTL:       10 * time.Minute,
+		})
+		if qerr != nil {
+			return nil, http.StatusServiceUnavailable, errorf(http.StatusServiceUnavailable, "配额服务暂不可用，请稍后重试")
+		}
+		if exceeded != nil && exceeded.Hard {
+			status := http.StatusTooManyRequests
+			if exceeded.Overage == quota.OverageBlock || exceeded.Overage == quota.OverageDegrade {
+				status = http.StatusConflict
+			}
+			return nil, status, exceeded
+		}
+		if lease != nil {
+			defer func() { _ = lease.Release(context.Background()) }()
+		}
+		defer func() {
+			if outErr == nil && outStatus >= 200 && outStatus < 300 {
+				_, _, _ = s.Quota.Record(context.Background(), quota.RecordRequest{
+					Subject:   subject,
+					Dimension: quota.DimEndpointInvocations,
+					Quantity:  1,
+					Source:    "control-plane",
+					Ref:       "endpoint:" + name,
+					Actor:     callerName(caller),
+					Role:      callerRole(caller),
+				})
+			}
+		}()
+	}
 	if caller == nil {
 		return nil, http.StatusUnauthorized, errorf(http.StatusUnauthorized, "需要身份认证")
 	}
@@ -790,4 +831,18 @@ func mockChatResponse(endpoint, version string, body []byte) []byte {
 	}
 	raw, _ := json.Marshal(resp)
 	return raw
+}
+
+func callerName(c *authpkg.CallerIdentity) string {
+	if c == nil {
+		return ""
+	}
+	return c.Username
+}
+
+func callerRole(c *authpkg.CallerIdentity) string {
+	if c == nil {
+		return ""
+	}
+	return c.Role
 }

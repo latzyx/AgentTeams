@@ -28,20 +28,54 @@ const (
 	PlatformMock           = "mock"
 )
 
+// Normalized inbound message type identifiers.
+const (
+	MsgTypeText        = "text"
+	MsgTypeImage       = "image"
+	MsgTypeVoice       = "voice"
+	MsgTypeFile        = "file"
+	MsgTypeVideo       = "video"
+	MsgTypeRichText    = "rich_text"
+	MsgTypeCard        = "card"
+	MsgTypeLocation    = "location"
+	MsgTypeLink        = "link"
+	MsgTypeEvent       = "event"
+	MsgTypeUnsupported = "unsupported"
+)
+
+// MediaAttachment describes non-text content carried by an inbound message.
+// URL/MediaID are platform-specific references; they are informational and
+// never fetched by the controller.
+type MediaAttachment struct {
+	Type     string `json:"type"`              // image | voice | video | file | sticker
+	URL      string `json:"url,omitempty"`     // public URL when the platform provides one
+	MediaID  string `json:"mediaId,omitempty"` // platform media/file key
+	Name     string `json:"name,omitempty"`    // file name when known
+	MimeType string `json:"mimeType,omitempty"`
+	Size     int64  `json:"size,omitempty"`
+	Duration int64  `json:"duration,omitempty"` // seconds when known
+}
+
 // Message is the normalized inbound IM message model shared by all adapters.
+// Adapters always populate Text with a readable fallback for non-text
+// messages (for example "[图片]") so routing and delivery work without
+// platform-specific logic in the service.
 type Message struct {
-	ID         string         `json:"id"`
-	ChannelID  string         `json:"channelId,omitempty"`
-	Platform   string         `json:"platform,omitempty"`
-	SenderID   string         `json:"senderId"`
-	SenderName string         `json:"senderName,omitempty"`
-	ChatID     string         `json:"chatId"`
-	ChatType   string         `json:"chatType"` // single | group
-	Text       string         `json:"text"`
-	Mentions   []string       `json:"mentions,omitempty"`
-	ReplyTo    string         `json:"replyTo,omitempty"`
-	Timestamp  int64          `json:"timestamp,omitempty"`
-	Raw        map[string]any `json:"-"`
+	ID          string            `json:"id"`
+	ChannelID   string            `json:"channelId,omitempty"`
+	Platform    string            `json:"platform,omitempty"`
+	SenderID    string            `json:"senderId"`
+	SenderName  string            `json:"senderName,omitempty"`
+	ChatID      string            `json:"chatId"`
+	ChatType    string            `json:"chatType"` // single | group
+	MsgType     string            `json:"msgType,omitempty"`
+	Text        string            `json:"text"`
+	Media       []MediaAttachment `json:"media,omitempty"`
+	Mentions    []string          `json:"mentions,omitempty"`
+	ReplyTo     string            `json:"replyTo,omitempty"`
+	ReplyTarget string            `json:"replyTarget,omitempty"` // platform reply endpoint (e.g. DingTalk sessionWebhook)
+	Timestamp   int64             `json:"timestamp,omitempty"`
+	Raw         map[string]any    `json:"-"`
 }
 
 // OutboundTarget selects the destination of an outbound message.
@@ -52,9 +86,20 @@ type OutboundTarget struct {
 	Kind string `json:"kind,omitempty"`
 }
 
+// Outbound message formats. Adapters render the requested format when the
+// platform supports it and degrade gracefully (markdown -> plain text, card ->
+// markdown/text) otherwise.
+const (
+	FormatText     = "text"
+	FormatMarkdown = "markdown"
+	FormatCard     = "card"
+)
+
 // OutboundMessage is the normalized outbound message payload.
 type OutboundMessage struct {
 	Text    string `json:"text"`
+	Title   string `json:"title,omitempty"`
+	Format  string `json:"format,omitempty"` // text (default) | markdown | card
 	ReplyTo string `json:"replyTo,omitempty"`
 }
 
@@ -63,14 +108,27 @@ type SendResult struct {
 	MessageID string `json:"messageId,omitempty"`
 }
 
+// Health status values.
+const (
+	HealthHealthy   = "healthy"
+	HealthDegraded  = "degraded"
+	HealthUnhealthy = "unhealthy"
+)
+
 // HealthStatus is the structured result of a channel health check.
 type HealthStatus struct {
-	OK         bool   `json:"ok"`
-	Platform   string `json:"platform"`
-	Configured bool   `json:"configured"`
-	Enabled    bool   `json:"enabled"`
-	Message    string `json:"message,omitempty"`
-	CheckedAt  string `json:"checkedAt,omitempty"`
+	OK                    bool              `json:"ok"`
+	Status                string            `json:"status,omitempty"` // healthy | degraded | unhealthy
+	Platform              string            `json:"platform"`
+	Configured            bool              `json:"configured"`
+	Enabled               bool              `json:"enabled"`
+	Mode                  string            `json:"mode,omitempty"` // callback | stream
+	Message               string            `json:"message,omitempty"`
+	Details               map[string]string `json:"details,omitempty"`
+	MissingCredentials    []string          `json:"missingCredentials,omitempty"`
+	LongConnection        bool              `json:"longConnection,omitempty"`
+	LongConnectionRunning bool              `json:"longConnectionRunning,omitempty"`
+	CheckedAt             string            `json:"checkedAt,omitempty"`
 }
 
 // CallbackRequest is the transport-agnostic inbound HTTP request handed to a
@@ -238,6 +296,7 @@ type RoomBinding struct {
 	SenderMatrixUserID string `json:"senderMatrixUserId,omitempty"`
 	HumanName          string `json:"humanName,omitempty"`
 	RouteName          string `json:"routeName,omitempty"`
+	ReplyTarget        string `json:"replyTarget,omitempty"`
 	UpdatedAt          string `json:"updatedAt,omitempty"`
 }
 
@@ -268,18 +327,70 @@ func (s *State) ensure() {
 	}
 }
 
-// Error carries an HTTP status and a user-facing message. Adapters return
-// errors created with Errorf for verification/configuration failures.
+// Error carries an HTTP status, a stable machine-readable code and a user-
+// facing message. Adapters return errors created with Errorf/ErrorfCode for
+// verification/configuration failures.
 type Error struct {
 	Status  int
+	Code    string
 	Message string
 }
 
 func (e *Error) Error() string { return e.Message }
 
-// Errorf builds a coded error.
+// ErrorCode maps an HTTP status to the stable default error code returned in
+// API error bodies.
+func ErrorCode(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return "im.bad_request"
+	case http.StatusUnauthorized:
+		return "im.unauthorized"
+	case http.StatusForbidden:
+		return "im.forbidden"
+	case http.StatusNotFound:
+		return "im.not_found"
+	case http.StatusMethodNotAllowed:
+		return "im.method_not_allowed"
+	case http.StatusConflict:
+		return "im.conflict"
+	case http.StatusTooManyRequests:
+		return "im.rate_limited"
+	case http.StatusRequestEntityTooLarge:
+		return "im.payload_too_large"
+	case http.StatusBadGateway:
+		return "im.upstream_failed"
+	case http.StatusServiceUnavailable:
+		return "im.unavailable"
+	default:
+		return "im.internal"
+	}
+}
+
+// CodeOf returns the stable error code for err.
+func CodeOf(err error) string {
+	if err == nil {
+		return ""
+	}
+	if e, ok := err.(*Error); ok {
+		if e.Code != "" {
+			return e.Code
+		}
+		if e.Status > 0 {
+			return ErrorCode(e.Status)
+		}
+	}
+	return ErrorCode(StatusOf(err))
+}
+
+// Errorf builds a coded error with the default code for status.
 func Errorf(status int, format string, args ...any) error {
-	return &Error{Status: status, Message: fmt.Sprintf(format, args...)}
+	return &Error{Status: status, Code: ErrorCode(status), Message: fmt.Sprintf(format, args...)}
+}
+
+// ErrorfCode builds a coded error with an explicit code.
+func ErrorfCode(status int, code, format string, args ...any) error {
+	return &Error{Status: status, Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
 // StatusOf maps an error to an HTTP status code.

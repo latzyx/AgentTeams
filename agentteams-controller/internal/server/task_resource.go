@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/httputil"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
 )
 
 // taskResource is the public task view. Storage records and notification routes
@@ -18,6 +19,7 @@ type taskResource struct {
 	Workbenches            *[]string              `json:"workbenches,omitempty"`
 	Recovery               *executionRecoveryView `json:"recovery,omitempty"`
 	Persist                map[string]any         `json:"persist,omitempty"`
+	Quota                  map[string]any         `json:"quota,omitempty"`
 	ExecutionGeneration    uint64                 `json:"executionGeneration,omitempty"`
 	HumanApproval          string                 `json:"humanApproval,omitempty"`
 	Cancellation           *mainTaskCancellation  `json:"cancellation,omitempty"`
@@ -127,6 +129,21 @@ func (h *TaskHandler) GetTaskResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resource := publicTaskResource(id, team, record)
+	if h.quota != nil && h.quota.Enabled() && team != "" {
+		view := map[string]any{"team": team}
+		if status, qerr := h.quota.Status(r.Context(), quota.Subject{Kind: quota.KindTeam, Name: team}, team); qerr == nil {
+			if ds, ok := status.Dimensions[quota.DimTokens]; ok {
+				view["tokens"] = ds
+			}
+			view["degraded"] = status.Degraded
+		}
+		if p := coordinationMap(record, "persist"); p != nil {
+			if state, ok := p["state"].(string); ok && (state == "quota_paused" || state == "budget_reached" || state == "expired") {
+				view["paused"] = state
+			}
+		}
+		resource.Quota = view
+	}
 	if resource.Kind == "execution" && (resource.Status == "in_progress" || resource.Status == "assigned") {
 		var execution taskExecution
 		raw, _ := json.Marshal(record["execution"])

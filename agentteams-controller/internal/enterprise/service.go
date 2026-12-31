@@ -21,6 +21,7 @@ import (
 	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -96,6 +97,10 @@ type Service struct {
 	// OSS reads the shared MCP registry so tool discovery and resource
 	// listings match the rest of the deployment.
 	OSS oss.StorageClient
+
+	// Quota enforces unified quota policies on Endpoint concurrency and
+	// invocation metering (nil when AGENTTEAMS_QUOTA_ENABLED is off).
+	Quota *quota.Service
 
 	httpClient *http.Client
 

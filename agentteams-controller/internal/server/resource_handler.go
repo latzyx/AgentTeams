@@ -23,6 +23,7 @@ import (
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/gateway"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/httputil"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/secureenv"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/service"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -49,6 +50,9 @@ type ResourceHandler struct {
 	// registry). Nil in embedded mode without MinIO: the affected endpoints
 	// then report the shared half as unavailable instead of failing.
 	oss oss.StorageClient
+	// quota enforces unified quota policies on resource creation (nil when
+	// AGENTTEAMS_QUOTA_ENABLED is off).
+	quota *quota.Service
 
 	defaultWorkerRuntime  string
 	defaultManagerRuntime string
@@ -288,7 +292,37 @@ func (h *ResourceHandler) CreateWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	h.stampControllerLabel(&worker.ObjectMeta)
 
+	var agentLease *quota.Lease
+	if h.quota != nil && h.quota.Enabled() {
+		org := quota.Subject{Kind: quota.KindOrg, Name: h.quota.Config().Org}
+		actor, role := "", ""
+		if caller != nil {
+			actor, role = caller.Username, caller.Role
+		}
+		lease, exceeded, qerr := h.quota.Acquire(r.Context(), quota.AcquireRequest{
+			Subject:   org,
+			Dimension: quota.DimAgents,
+			Quantity:  1,
+			Source:    "control-plane",
+			Ref:       "worker:" + worker.Name,
+			Actor:     actor,
+			Role:      role,
+			KeepRef:   true,
+		})
+		if qerr != nil {
+			writeQuotaFailure(w, qerr)
+			return
+		}
+		if exceeded != nil && exceeded.Hard {
+			writeQuotaExceeded(w, exceeded)
+			return
+		}
+		agentLease = lease
+	}
 	if err := h.client.Create(r.Context(), worker); err != nil {
+		if agentLease != nil {
+			_ = agentLease.Release(r.Context())
+		}
 		writeK8sError(w, "create worker", err)
 		return
 	}
@@ -890,6 +924,9 @@ func (h *ResourceHandler) DeleteWorker(w http.ResponseWriter, r *http.Request) {
 	if err := h.client.Delete(r.Context(), worker); err != nil {
 		writeK8sError(w, "delete worker", err)
 		return
+	}
+	if h.quota != nil && h.quota.Enabled() {
+		_ = h.quota.ReleaseRef(r.Context(), "worker:"+name)
 	}
 
 	w.WriteHeader(http.StatusNoContent)

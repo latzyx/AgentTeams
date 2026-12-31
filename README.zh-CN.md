@@ -532,6 +532,7 @@ python scripts/export-debug-log.py --range 1h
 | [docs/zh-cn/design/member-runtime-config-contract.md](docs/zh-cn/design/member-runtime-config-contract.md) | 成员运行时配置契约 |
 | [docs/zh-cn/design/teamharness/boundary-and-contracts.md](docs/zh-cn/design/teamharness/boundary-and-contracts.md) | TeamHarness v0.1 边界与契约 |
 | [docs/design/task-api-coordination.md](docs/design/task-api-coordination.md) | Task 派发、验收、通知和交付回执 |
+| [docs/design/quota.md](docs/design/quota.md) | 统一额度与用量：主体继承、维度、API 契约、执行点与降级 |
 
 > 中文设计文档另见 [Task 协作协议](docs/design/teamharness/task-cli-protocol.md)、[持续模式](docs/design/task-persist.zh-CN.md)、[运行时集成计划](docs/design/teamharness/runtime-integration-tdd-plan.md) 和 `docs/design/internal/`。
 

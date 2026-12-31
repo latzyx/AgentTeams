@@ -16,6 +16,7 @@ import (
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/httputil"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
 )
 
 var persistLabel = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
@@ -135,15 +136,18 @@ func persistSteps(task map[string]any) [][]string {
 }
 
 type persistInput struct {
-	Deadline    *time.Time     `json:"deadline,omitempty"`
-	MaxTokens   *int64         `json:"maxTokens,omitempty"`
-	Mode        string         `json:"mode"`
-	Goal        string         `json:"goal"`
-	Generation  string         `json:"generation"`
-	State       string         `json:"state"`
-	Fingerprint string         `json:"fingerprint"`
-	Details     map[string]any `json:"details"`
-	Previous    string         `json:"previous"`
+	Deadline  *time.Time `json:"deadline,omitempty"`
+	MaxTokens *int64     `json:"maxTokens,omitempty"`
+	Mode      string     `json:"mode"`
+	Goal      string     `json:"goal"`
+	// InheritQuota, when true and no explicit maxTokens is supplied, sets the
+	// task's token budget to the owning Team's remaining usage.tokens quota.
+	InheritQuota bool           `json:"inheritQuota,omitempty"`
+	Generation   string         `json:"generation"`
+	State        string         `json:"state"`
+	Fingerprint  string         `json:"fingerprint"`
+	Details      map[string]any `json:"details"`
+	Previous     string         `json:"previous"`
 }
 
 func (h *TaskHandler) SetPersist(w http.ResponseWriter, r *http.Request) {
@@ -237,6 +241,32 @@ func (h *TaskHandler) SetPersist(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if in.InheritQuota && in.MaxTokens == nil && budget == 0 {
+			if h.quota == nil || !h.quota.Enabled() {
+				writeError(w, 409, "quota is not enabled")
+				return
+			}
+			team := coordinationString(task, "team_id")
+			if team == "" {
+				team = caller.Team
+			}
+			status, err := h.quota.Status(r.Context(), quota.Subject{Kind: quota.KindTeam, Name: team}, team)
+			if err != nil {
+				writeQuotaFailure(w, err)
+				return
+			}
+			ds, ok := status.Dimensions[quota.DimTokens]
+			if !ok || ds.Limit <= 0 {
+				writeError(w, 409, "no token quota configured for the owning Team")
+				return
+			}
+			if ds.Remaining <= 0 {
+				ex := &quota.ExceededError{Dimension: quota.DimTokens, Limit: ds.Limit, Used: ds.Used, Window: ds.Window, ResetAt: ds.ResetAt, Overage: ds.Overage, Action: quota.ActionFor(quota.DimTokens), Subject: quota.Subject{Kind: quota.KindTeam, Name: team}.String(), Level: quota.Subject{Kind: quota.KindTeam, Name: team}.String(), Hard: true, Message: "team token quota exhausted"}
+				writeQuotaExceeded(w, ex)
+				return
+			}
+			budget = ds.Remaining
+		}
 		if used, ok := nonnegativeMetric(p, "tokensUsed"); ok && budget > 0 && budget <= used {
 			writeError(w, 409, "increase the total budget above reported usage")
 			return
@@ -248,7 +278,7 @@ func (h *TaskHandler) SetPersist(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		oldBudget, _ := nonnegativeMetric(p, "maxTokens")
-		if p["mode"] != in.Mode || p["goal"] != in.Goal || coordinationString(p, "deadline") != deadline || budget != oldBudget {
+		if p["mode"] != in.Mode || p["goal"] != in.Goal || coordinationString(p, "deadline") != deadline || budget != oldBudget || p["state"] == "quota_paused" {
 			clearPersist(task)
 			var nonce [16]byte
 			if _, err := rand.Read(nonce[:]); err != nil {
@@ -278,7 +308,7 @@ func (h *TaskHandler) SetPersist(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !validArtifactDigest(in.Fingerprint) || !persistLabel.MatchString(in.State) ||
-			in.State == "budget_reached" || in.State == "expired" || in.State == "usage_unavailable" {
+			in.State == "budget_reached" || in.State == "expired" || in.State == "usage_unavailable" || in.State == "quota_paused" {
 			writeError(w, 400, "invalid observation")
 			return
 		}
@@ -299,7 +329,7 @@ func (h *TaskHandler) SetPersist(w http.ResponseWriter, r *http.Request) {
 		}
 		if wake && p["maxTokens"] != nil {
 			h.checkPersistBudget(r.Context(), caller, task, p)
-			if p["state"] == "usage_unavailable" || p["state"] == "budget_reached" {
+			if p["state"] == "usage_unavailable" || p["state"] == "budget_reached" || p["state"] == "quota_paused" {
 				wake = false
 				in.State = coordinationString(p, "state")
 				in.Fingerprint = coordinationString(p, "fingerprint")

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -204,8 +205,14 @@ func (c *Connector) HandleCallback(_ context.Context, cfg *im.ChannelConfig, req
 	if len(outer.Event) == 0 {
 		return result, nil
 	}
-	// Ignore non-message events (they are acknowledged with 200).
 	if eventType != "" && eventType != "im.message.receive_v1" {
+		// Non-message events are acknowledged. Known lightweight notifications
+		// are normalized into a placeholder event message so routes can opt in.
+		msg, ok := decodeFeishuEvent(eventType, outer.Event)
+		if ok {
+			msg.Platform = Platform
+			result.Messages = []im.Message{msg}
+		}
 		return result, nil
 	}
 	var ev messageEvent
@@ -213,18 +220,14 @@ func (c *Connector) HandleCallback(_ context.Context, cfg *im.ChannelConfig, req
 		return nil, im.Errorf(http.StatusBadRequest, "飞书事件内容无效")
 	}
 	if ev.Type != "" && ev.Type != "im.message.receive_v1" {
+		msg, ok := decodeFeishuEvent(ev.Type, outer.Event)
+		if ok {
+			msg.Platform = Platform
+			result.Messages = []im.Message{msg}
+		}
 		return result, nil
 	}
 	if strings.EqualFold(ev.Sender.SenderType, "app") || strings.EqualFold(ev.Sender.SenderType, "bot") {
-		return result, nil
-	}
-	if ev.Message.MessageType != "" && ev.Message.MessageType != "text" {
-		return result, nil
-	}
-	var content struct {
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal([]byte(ev.Message.Content), &content); err != nil || strings.TrimSpace(content.Text) == "" {
 		return result, nil
 	}
 	senderID := ev.Sender.SenderID.OpenID
@@ -234,26 +237,342 @@ func (c *Connector) HandleCallback(_ context.Context, cfg *im.ChannelConfig, req
 	if senderID == "" {
 		senderID = ev.Sender.SenderID.UnionID
 	}
-	var mentions []string
-	for _, m := range ev.Message.Mentions {
-		id := m.ID.OpenID
+	msg, ok := decodeFeishuMessage(ev, senderID, c.clock().Unix())
+	if !ok {
+		return result, nil
+	}
+	msg.Platform = Platform
+	result.Messages = []im.Message{msg}
+	return result, nil
+}
+
+// decodeFeishuMessage maps a Feishu/Lark message event to the unified model.
+// Media/rich-text/card messages become readable placeholder text plus
+// structured media metadata; unknown types degrade explicitly.
+func decodeFeishuMessage(ev messageEvent, senderID string, now int64) (im.Message, bool) {
+	m := ev.Message
+	msg := im.Message{
+		ID:        m.MessageID,
+		SenderID:  senderID,
+		ChatID:    m.ChatID,
+		ChatType:  im.NormalizeChatType(m.ChatType),
+		Timestamp: now,
+	}
+	for _, mention := range m.Mentions {
+		id := mention.ID.OpenID
 		if id == "" {
-			id = m.ID.UserID
+			id = mention.ID.UserID
 		}
 		if id != "" {
-			mentions = append(mentions, id)
+			msg.Mentions = append(msg.Mentions, id)
 		}
 	}
-	result.Messages = []im.Message{{
-		ID:        ev.Message.MessageID,
+	content := strings.TrimSpace(m.Content)
+	msgType := strings.ToLower(strings.TrimSpace(m.MessageType))
+	parse := func(dst any) bool {
+		if content == "" {
+			return false
+		}
+		return json.Unmarshal([]byte(content), dst) == nil
+	}
+	switch msgType {
+	case "", "text":
+		var c struct {
+			Text string `json:"text"`
+		}
+		if !parse(&c) || strings.TrimSpace(c.Text) == "" {
+			return msg, false
+		}
+		msg.MsgType = im.MsgTypeText
+		msg.Text = c.Text
+	case "post":
+		msg.MsgType = im.MsgTypeRichText
+		text := parseFeishuPost(content)
+		if text == "" {
+			text = "[富文本]"
+		}
+		msg.Text = text
+	case "image":
+		var c struct {
+			ImageKey string `json:"image_key"`
+		}
+		parse(&c)
+		msg.MsgType = im.MsgTypeImage
+		msg.Text = "[图片]"
+		msg.Media = []im.MediaAttachment{{Type: "image", MediaID: c.ImageKey}}
+	case "file":
+		var c struct {
+			FileKey  string `json:"file_key"`
+			FileName string `json:"file_name"`
+		}
+		parse(&c)
+		msg.MsgType = im.MsgTypeFile
+		name := strings.TrimSpace(c.FileName)
+		if name == "" {
+			name = "未命名文件"
+		}
+		msg.Text = "[文件] " + name
+		msg.Media = []im.MediaAttachment{{Type: "file", MediaID: c.FileKey, Name: name}}
+	case "audio":
+		var c struct {
+			FileKey  string `json:"file_key"`
+			Duration int64  `json:"duration"`
+		}
+		parse(&c)
+		msg.MsgType = im.MsgTypeVoice
+		text := "[语音]"
+		if c.Duration > 0 {
+			text = fmt.Sprintf("[语音 %d 秒]", c.Duration/1000)
+			if c.Duration < 1000 {
+				text = "[语音]"
+			}
+		}
+		msg.Text = text
+		msg.Media = []im.MediaAttachment{{Type: "voice", MediaID: c.FileKey, Duration: c.Duration}}
+	case "media":
+		var c struct {
+			FileKey  string `json:"file_key"`
+			FileName string `json:"file_name"`
+			Duration int64  `json:"duration"`
+		}
+		parse(&c)
+		msg.MsgType = im.MsgTypeVideo
+		name := strings.TrimSpace(c.FileName)
+		if name == "" {
+			name = "视频"
+		}
+		msg.Text = "[视频] " + name
+		msg.Media = []im.MediaAttachment{{Type: "video", MediaID: c.FileKey, Name: name, Duration: c.Duration}}
+	case "sticker":
+		var c struct {
+			FileKey string `json:"file_key"`
+		}
+		parse(&c)
+		msg.MsgType = im.MsgTypeImage
+		msg.Text = "[表情]"
+		msg.Media = []im.MediaAttachment{{Type: "sticker", MediaID: c.FileKey}}
+	case "interactive":
+		msg.MsgType = im.MsgTypeCard
+		text := parseFeishuCard(content)
+		if text == "" {
+			text = "[卡片]"
+		} else {
+			text = "[卡片] " + text
+		}
+		msg.Text = text
+	case "share_chat", "share_user":
+		msg.MsgType = im.MsgTypeLink
+		text := extractJSONStrings(content)
+		if text == "" {
+			text = "[分享]"
+		} else {
+			text = "[分享] " + text
+		}
+		msg.Text = text
+	default:
+		msg.MsgType = im.MsgTypeUnsupported
+		rawType := strings.TrimSpace(m.MessageType)
+		if rawType == "" {
+			rawType = "unknown"
+		}
+		msg.Text = "[暂不支持的消息类型：" + rawType + "]"
+	}
+	return msg, strings.TrimSpace(msg.Text) != ""
+}
+
+func parseFeishuPost(content string) string {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(content), &root); err != nil {
+		return ""
+	}
+	locale := "zh_cn"
+	if _, ok := root[locale]; !ok {
+		if _, ok := root["en_us"]; ok {
+			locale = "en_us"
+		} else {
+			for k := range root {
+				locale = k
+				break
+			}
+		}
+	}
+	raw, ok := root[locale]
+	if !ok {
+		return ""
+	}
+	var body struct {
+		Title   string `json:"title"`
+		Content [][]struct {
+			Tag      string `json:"tag"`
+			Text     string `json:"text"`
+			Href     string `json:"href"`
+			UserName string `json:"user_name"`
+			ImageKey string `json:"image_key"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return ""
+	}
+	var parts []string
+	if title := strings.TrimSpace(body.Title); title != "" {
+		parts = append(parts, title)
+	}
+	for _, line := range body.Content {
+		var lineParts []string
+		for _, seg := range line {
+			switch strings.ToLower(seg.Tag) {
+			case "text":
+				lineParts = append(lineParts, seg.Text)
+			case "a":
+				text := seg.Text
+				if text == "" {
+					text = seg.Href
+				} else if seg.Href != "" && seg.Href != seg.Text {
+					text = text + " (" + seg.Href + ")"
+				}
+				lineParts = append(lineParts, text)
+			case "at":
+				lineParts = append(lineParts, "@"+seg.UserName)
+			case "img":
+				lineParts = append(lineParts, "[图片]")
+			case "media":
+				lineParts = append(lineParts, "[视频]")
+			case "emotion":
+				lineParts = append(lineParts, "[表情]")
+			}
+		}
+		if lineText := strings.TrimSpace(strings.Join(lineParts, " ")); lineText != "" {
+			parts = append(parts, lineText)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func parseFeishuCard(content string) string {
+	var card map[string]any
+	if err := json.Unmarshal([]byte(content), &card); err != nil {
+		return ""
+	}
+	var parts []string
+	if title, ok := card["title"].(string); ok && strings.TrimSpace(title) != "" {
+		parts = append(parts, strings.TrimSpace(title))
+	}
+	if header, ok := card["header"].(map[string]any); ok {
+		if title, ok := header["title"].(map[string]any); ok {
+			if content, ok := title["content"].(string); ok && strings.TrimSpace(content) != "" {
+				parts = append(parts, strings.TrimSpace(content))
+			}
+		}
+	}
+	collectCardText(card, &parts)
+	return strings.Join(parts, "\n")
+}
+
+func collectCardText(v any, parts *[]string) {
+	switch t := v.(type) {
+	case map[string]any:
+		if text, ok := t["content"].(string); ok && strings.TrimSpace(text) != "" {
+			*parts = append(*parts, strings.TrimSpace(text))
+			return
+		}
+		if text, ok := t["text"].(string); ok && strings.TrimSpace(text) != "" {
+			*parts = append(*parts, strings.TrimSpace(text))
+			return
+		}
+		for k, child := range t {
+			if k == "title" || k == "header" {
+				continue
+			}
+			collectCardText(child, parts)
+		}
+	case []any:
+		for _, child := range t {
+			collectCardText(child, parts)
+		}
+	}
+}
+
+func extractJSONStrings(content string) string {
+	var v any
+	if err := json.Unmarshal([]byte(content), &v); err != nil {
+		return ""
+	}
+	var parts []string
+	collectStringValues(v, &parts)
+	return strings.Join(parts, " ")
+}
+
+func collectStringValues(v any, parts *[]string) {
+	switch t := v.(type) {
+	case string:
+		if strings.TrimSpace(t) != "" {
+			*parts = append(*parts, strings.TrimSpace(t))
+		}
+	case map[string]any:
+		for _, child := range t {
+			collectStringValues(child, parts)
+		}
+	case []any:
+		for _, child := range t {
+			collectStringValues(child, parts)
+		}
+	}
+}
+
+// decodeFeishuEvent normalizes non-message events into a placeholder event
+// message. Events without an identifiable sender/chat are acknowledged only.
+func decodeFeishuEvent(eventType string, raw json.RawMessage) (im.Message, bool) {
+	if strings.TrimSpace(eventType) == "" {
+		return im.Message{}, false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return im.Message{}, false
+	}
+	senderID := ""
+	chatID := ""
+	if op, ok := payload["operator"].(map[string]any); ok {
+		senderID = firstString(op, "open_id", "user_id", "union_id")
+	}
+	if senderID == "" {
+		if sender, ok := payload["sender"].(map[string]any); ok {
+			if sid, ok := sender["sender_id"].(map[string]any); ok {
+				senderID = firstString(sid, "open_id", "user_id", "union_id")
+			}
+		}
+	}
+	if chatID == "" {
+		if chat, ok := payload["chat_id"].(string); ok {
+			chatID = chat
+		}
+	}
+	var parts []string
+	parts = append(parts, "[事件] "+eventType)
+	collectStringValues(payload, &parts)
+	if senderID == "" {
+		senderID = "event"
+	}
+	if chatID == "" {
+		chatID = senderID
+	}
+	return im.Message{
+		MsgType:   im.MsgTypeEvent,
+		ID:        "event:" + eventType + ":" + senderID + ":" + chatID,
 		SenderID:  senderID,
-		ChatID:    ev.Message.ChatID,
-		ChatType:  im.NormalizeChatType(ev.Message.ChatType),
-		Text:      content.Text,
-		Mentions:  mentions,
-		Timestamp: c.clock().Unix(),
-	}}
-	return result, nil
+		ChatID:    chatID,
+		ChatType:  "single",
+		Text:      strings.Join(parts, " "),
+		Timestamp: time.Now().Unix(),
+	}, true
+}
+
+func firstString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 type tokenResponse struct {
@@ -263,13 +582,24 @@ type tokenResponse struct {
 	Expire            int    `json:"expire"`
 }
 
+func (c *Connector) tokenCacheKey(cfg *im.ChannelConfig) string {
+	return apiBase(cfg) + "|" + cred(cfg, "appId") + "|" + cred(cfg, "appSecret")
+}
+
+func (c *Connector) invalidateToken(cfg *im.ChannelConfig) {
+	c.mu.Lock()
+	delete(c.tokens, c.tokenCacheKey(cfg))
+	c.mu.Unlock()
+}
+
 func (c *Connector) tenantToken(ctx context.Context, cfg *im.ChannelConfig) (string, error) {
-	cacheKey := apiBase(cfg) + "|" + cred(cfg, "appId") + "|" + cred(cfg, "appSecret")
+	cacheKey := c.tokenCacheKey(cfg)
 	c.mu.Lock()
 	if c.tokens != nil {
 		if entry, ok := c.tokens[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+			token := entry.token
 			c.mu.Unlock()
-			return entry.token, nil
+			return token, nil
 		}
 	}
 	c.mu.Unlock()
@@ -328,36 +658,80 @@ func (c *Connector) Send(ctx context.Context, cfg *im.ChannelConfig, target im.O
 	default:
 		return im.SendResult{}, im.Errorf(http.StatusBadRequest, "不支持的飞书目标类型：%s", target.Kind)
 	}
-	token, err := c.tenantToken(ctx, cfg)
-	if err != nil {
-		return im.SendResult{}, err
+	msgType := "text"
+	var content []byte
+	format := strings.ToLower(strings.TrimSpace(msg.Format))
+	switch format {
+	case im.FormatMarkdown, im.FormatCard:
+		msgType = "interactive"
+		text := strings.TrimSpace(msg.Text)
+		if format == im.FormatCard {
+			text = im.DegradeMarkdown(text)
+		}
+		card := map[string]any{
+			"config": map[string]any{"wide_screen_mode": true},
+			"elements": []any{
+				map[string]any{"tag": "markdown", "content": text},
+			},
+		}
+		if title := strings.TrimSpace(msg.Title); title != "" {
+			card["header"] = map[string]any{
+				"title": map[string]any{"tag": "plain_text", "content": title},
+			}
+		}
+		content, _ = json.Marshal(card)
+	default:
+		content, _ = json.Marshal(map[string]string{"text": im.OutboundText(msg)})
 	}
-	content, _ := json.Marshal(map[string]string{"text": msg.Text})
 	payload, _ := json.Marshal(map[string]any{
 		"receive_id": target.ID,
-		"msg_type":   "text",
+		"msg_type":   msgType,
 		"content":    string(content),
 	})
 	endpoint := apiBase(cfg) + "/open-apis/im/v1/messages?receive_id_type=" + url.QueryEscape(receiveType)
-	body, err := c.doJSON(ctx, http.MethodPost, endpoint, payload, token)
-	if err != nil {
-		return im.SendResult{}, err
+	for attempt := 0; attempt < 2; attempt++ {
+		token, err := c.tenantToken(ctx, cfg)
+		if err != nil {
+			return im.SendResult{}, err
+		}
+		body, err := c.doJSON(ctx, http.MethodPost, endpoint, payload, token)
+		if err != nil {
+			return im.SendResult{}, err
+		}
+		var resp struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+			Data struct {
+				MessageID string `json:"message_id"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return im.SendResult{}, im.Errorf(http.StatusBadGateway, "飞书发送响应无效")
+		}
+		if resp.Code != 0 {
+			if attempt == 0 && isFeishuTokenError(resp.Code) {
+				c.invalidateToken(cfg)
+				continue
+			}
+			return im.SendResult{}, im.Errorf(http.StatusBadGateway, "飞书发送失败：%d %s", resp.Code, resp.Msg)
+		}
+		return im.SendResult{MessageID: resp.Data.MessageID}, nil
 	}
-	var resp struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-		Data struct {
-			MessageID string `json:"message_id"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return im.SendResult{}, im.Errorf(http.StatusBadGateway, "飞书发送响应无效")
-	}
-	if resp.Code != 0 {
-		return im.SendResult{}, im.Errorf(http.StatusBadGateway, "飞书发送失败：%d %s", resp.Code, resp.Msg)
-	}
-	return im.SendResult{MessageID: resp.Data.MessageID}, nil
+	return im.SendResult{}, im.Errorf(http.StatusBadGateway, "飞书发送失败：令牌刷新后仍鉴权失败")
 }
+
+func isFeishuTokenError(code int) bool {
+	switch code {
+	case 99991661, 99991663, 99991664, 99991668:
+		return true
+	default:
+		return false
+	}
+}
+
+// MaxMessageBytes bounds outbound text chunking below Feishu's message size
+// limit with headroom for JSON framing.
+func (c *Connector) MaxMessageBytes(_ *im.ChannelConfig) int { return 30000 }
 
 func (c *Connector) doJSON(ctx context.Context, method, target string, payload []byte, bearer string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(payload))

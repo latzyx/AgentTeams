@@ -15,6 +15,7 @@ import (
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/httputil"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/matrix"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/service"
 	"k8s.io/utils/lru"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -28,6 +29,7 @@ type TaskHandler struct {
 	namespace           string
 	oss                 oss.StorageClient
 	matrix              matrix.Client // for task notifications
+	quota               *quota.Service
 	taskAssigned        func()        // local queue hint after a durable assignment commit
 	recovery            *TaskRecoveryHandler
 	coordination        *CoordinationHandler

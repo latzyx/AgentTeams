@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/audit"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
 	"golang.org/x/sync/singleflight"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -64,12 +65,42 @@ type Service struct {
 	deliverMu sync.RWMutex
 	deliverer Deliverer
 
-	dedup   *deduper
-	limiter *rateLimiter
-	flight  singleflight.Group
+	dedup       *deduper
+	limiter     *rateLimiter
+	sharedGuard ReplayGuard
+	flight      singleflight.Group
+
+	longMu     sync.Mutex
+	longConns  map[string]*longConnState
+	rootCtx    context.Context
+	rootCancel context.CancelFunc
 
 	sendAttempts int
 	retryBackoff time.Duration
+
+	// quota enforces the unified IM-channel message quota when enabled.
+	quota *quota.Service
+}
+
+type longConnState struct {
+	cancel context.CancelFunc
+	hash   string
+}
+
+// ChannelHealth is one channel's health entry in the aggregate overview.
+type ChannelHealth struct {
+	ID       string `json:"id"`
+	Platform string `json:"platform"`
+	HealthStatus
+}
+
+// HealthOverview is the aggregate IM service health response.
+type HealthOverview struct {
+	OK        bool            `json:"ok"`
+	Enabled   bool            `json:"enabled"`
+	Mock      bool            `json:"mock"`
+	Channels  []ChannelHealth `json:"channels"`
+	CheckedAt string          `json:"checkedAt"`
 }
 
 // NewService constructs an IM service. cfg.Enabled is informational here;
@@ -85,6 +116,7 @@ func NewService(cfg Config, store Store, secrets SecretStore) *Service {
 	if attempts <= 0 {
 		attempts = 3
 	}
+	rootCtx, rootCancel := context.WithCancel(context.Background())
 	return &Service{
 		cfg:          cfg,
 		store:        store,
@@ -94,8 +126,26 @@ func NewService(cfg Config, store Store, secrets SecretStore) *Service {
 		connectors:   map[string]Connector{},
 		dedup:        newDeduper(8192, time.Hour),
 		limiter:      newRateLimiter(time.Minute),
+		longConns:    map[string]*longConnState{},
+		rootCtx:      rootCtx,
+		rootCancel:   rootCancel,
 		sendAttempts: attempts,
 		retryBackoff: 200 * time.Millisecond,
+	}
+}
+
+// SetSharedGuard installs a cross-replica dedup/rate-limit guard backed by
+// shared object storage. Without it the service uses in-process caches.
+func (s *Service) SetSharedGuard(guard ReplayGuard) {
+	s.stateMu.Lock()
+	s.sharedGuard = guard
+	s.stateMu.Unlock()
+}
+
+// Close stops background long connections and watchers.
+func (s *Service) Close() {
+	if s.rootCancel != nil {
+		s.rootCancel()
 	}
 }
 
@@ -107,6 +157,46 @@ func (s *Service) Enabled() bool { return s.cfg.Enabled }
 
 // SetAudit attaches the shared audit client (optional).
 func (s *Service) SetAudit(client *audit.Client) { s.audit = client }
+
+// SetQuota installs the unified quota service for IM-channel message limits.
+func (s *Service) SetQuota(q *quota.Service) {
+	s.stateMu.Lock()
+	s.quota = q
+	s.stateMu.Unlock()
+}
+
+// allowQuota admits and meters one inbound/outbound IM message against the
+// channel's usage.imMessages quota. A hard limit returns false; warn overages
+// proceed. Storage errors fail closed for the message (dropped, logged).
+func (s *Service) allowQuota(ctx context.Context, channelID string) bool {
+	s.stateMu.Lock()
+	q := s.quota
+	s.stateMu.Unlock()
+	if q == nil || !q.Enabled() {
+		return true
+	}
+	lease, exceeded, err := q.Acquire(ctx, quota.AcquireRequest{
+		Subject:   quota.Subject{Kind: quota.KindIMChannel, Name: channelID},
+		Dimension: quota.DimIMMessages,
+		Quantity:  1,
+		Source:    "control-plane",
+		Ref:       "im:" + channelID,
+		Actor:     "im-service",
+		Role:      "admin",
+	})
+	if err != nil {
+		log.FromContext(ctx).Error(err, "IM message quota unavailable; message rejected", "channel", channelID)
+		return false
+	}
+	if exceeded != nil && exceeded.Hard {
+		log.FromContext(ctx).Info("IM message quota exceeded", "channel", channelID, "dimension", exceeded.Dimension, "limit", exceeded.Limit, "used", exceeded.Used, "resetAt", exceeded.ResetAt)
+		return false
+	}
+	if lease != nil {
+		_ = lease.Commit(ctx)
+	}
+	return true
+}
 
 // SetDeliverer installs the Matrix/conversation sink. Safe to call once during
 // server wiring before requests are served.
@@ -254,7 +344,8 @@ func (s *Service) withCredentials(ctx context.Context, ch *ChannelConfig) (*Chan
 
 // SeedChannels applies startup configuration (file/env). Valid channels are
 // upserted over persisted state of the same ID; any invalid channel fails the
-// seed without partially applying it.
+// seed without partially applying it. A seed that omits the credentials map
+// (nil) keeps existing stored credentials, matching the admin API semantics.
 func (s *Service) SeedChannels(ctx context.Context, seeds []ChannelConfig) error {
 	if len(seeds) == 0 {
 		return nil
@@ -263,10 +354,25 @@ func (s *Service) SeedChannels(ctx context.Context, seeds []ChannelConfig) error
 		cfg   ChannelConfig
 		creds map[string]string
 	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	st, err := s.store.Load(ctx)
+	if err != nil {
+		return err
+	}
 	preparedSeeds := make([]prepared, 0, len(seeds))
 	for i := range seeds {
 		ch := seeds[i]
-		creds := cloneStringMap(ch.Credentials)
+		var creds map[string]string
+		if ch.Credentials == nil {
+			existing, err := s.loadCredentials(ctx, ch.ID)
+			if err != nil {
+				return fmt.Errorf("channel %q: %w", ch.ID, err)
+			}
+			creds = cloneStringMap(existing)
+		} else {
+			creds = cloneStringMap(ch.Credentials)
+		}
 		if creds == nil {
 			creds = map[string]string{}
 		}
@@ -283,13 +389,6 @@ func (s *Service) SeedChannels(ctx context.Context, seeds []ChannelConfig) error
 			return fmt.Errorf("channel %q: %w", ch.ID, err)
 		}
 		preparedSeeds = append(preparedSeeds, prepared{cfg: candidate, creds: creds})
-	}
-
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	st, err := s.store.Load(ctx)
-	if err != nil {
-		return err
 	}
 	now := s.now().UTC().Format(time.RFC3339)
 	for _, p := range preparedSeeds {
@@ -313,6 +412,7 @@ func (s *Service) SeedChannels(ctx context.Context, seeds []ChannelConfig) error
 		return err
 	}
 	s.updateStateCache(st)
+	s.syncLongConnectionsLocked(ctx, st)
 	return nil
 }
 
@@ -445,6 +545,7 @@ func (s *Service) PutChannel(ctx context.Context, id string, input ChannelInput,
 		return ChannelView{}, err
 	}
 	s.updateStateCache(st)
+	s.syncLongConnectionsLocked(ctx, st)
 	s.recordAudit(ctx, audit.Event{
 		Who:    actor,
 		Role:   "admin",
@@ -477,6 +578,7 @@ func (s *Service) DeleteChannel(ctx context.Context, id, actor string) error {
 		return err
 	}
 	s.updateStateCache(st)
+	s.syncLongConnectionsLocked(ctx, st)
 	s.recordAudit(ctx, audit.Event{
 		Who:    actor,
 		Role:   "admin",
@@ -484,6 +586,68 @@ func (s *Service) DeleteChannel(ctx context.Context, id, actor string) error {
 		Action: "im_channel_delete",
 	})
 	return nil
+}
+
+// Reload re-reads startup configuration (file/env) and upserts its channels.
+// It returns the number of seed channels applied. Admin-created channels not
+// present in the seed source are kept.
+func (s *Service) Reload(ctx context.Context) (int, error) {
+	seeds, err := s.cfg.LoadSeeds()
+	if err != nil {
+		return 0, err
+	}
+	if err := s.SeedChannels(ctx, seeds); err != nil {
+		return 0, err
+	}
+	return len(seeds), nil
+}
+
+// StartConfigReloadWatcher polls AGENTTEAMS_IM_CONFIG for modifications and
+// reloads channels (and restarts long connections) when the file changes.
+// It is a no-op when no ConfigFile is configured or interval <= 0.
+func (s *Service) StartConfigReloadWatcher(ctx context.Context, interval time.Duration) {
+	if interval <= 0 || s.cfg.ConfigFile == "" {
+		return
+	}
+	var lastMod time.Time
+	var lastSize int64 = -1
+	if info, err := os.Stat(s.cfg.ConfigFile); err == nil {
+		lastMod = info.ModTime()
+		lastSize = info.Size()
+	}
+	mergedCtx, cancel := context.WithCancel(ctx)
+	go func() {
+		<-s.rootCtx.Done()
+		cancel()
+	}()
+	go func() {
+		defer cancel()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-mergedCtx.Done():
+				return
+			case <-ticker.C:
+				info, err := os.Stat(s.cfg.ConfigFile)
+				if err != nil {
+					log.FromContext(mergedCtx).Error(err, "IM config watcher stat failed", "file", s.cfg.ConfigFile)
+					continue
+				}
+				if info.ModTime().Equal(lastMod) && info.Size() == lastSize {
+					continue
+				}
+				lastMod = info.ModTime()
+				lastSize = info.Size()
+				n, err := s.Reload(mergedCtx)
+				if err != nil {
+					log.FromContext(mergedCtx).Error(err, "IM config hot reload failed", "file", s.cfg.ConfigFile)
+					continue
+				}
+				log.FromContext(mergedCtx).Info("IM config hot reloaded", "channels", n)
+			}
+		}
+	}()
 }
 
 // Health checks a channel's configuration and connector health.
@@ -508,11 +672,82 @@ func (s *Service) Health(ctx context.Context, id string) (HealthStatus, error) {
 	status.Platform = ch.Platform
 	status.Enabled = ch.Enabled
 	status.CheckedAt = s.now().UTC().Format(time.RFC3339)
+	status.Mode = "callback"
+	longNeeded := false
+	if modeConn, ok := conn.(LongConnectionMode); ok && modeConn.UsesLongConnection(cfg) {
+		longNeeded = true
+		status.Mode = "stream"
+	}
+	status.LongConnection = longNeeded
+	status.LongConnectionRunning = s.longConnectionRunning(id)
+	if status.Details == nil {
+		status.Details = map[string]string{}
+	}
+	status.Details["callbackPath"] = CallbackPath(ch.ID)
+	status.Details["credentialFields"] = strings.Join(ch.CredentialFields, ",")
+	if status.MissingCredentials == nil {
+		status.MissingCredentials = s.missingCredentials(cfg, conn)
+	}
 	if !ch.Enabled {
 		status.OK = false
+		status.Status = HealthUnhealthy
 		status.Message = "通道未启用"
+		return status, nil
+	}
+	switch {
+	case !status.OK && !status.Configured:
+		status.Status = HealthUnhealthy
+	case !status.OK:
+		status.Status = HealthDegraded
+	case longNeeded && !status.LongConnectionRunning:
+		status.Status = HealthDegraded
+		if status.Message == "" || !strings.Contains(status.Message, "长连接") {
+			status.Message = strings.TrimSpace(status.Message + "；长连接未运行")
+		}
+	default:
+		status.Status = HealthHealthy
 	}
 	return status, nil
+}
+
+// missingCredentials lists credential keys referenced by the channel config
+// validation. It is best-effort: adapters report clearer messages in
+// HealthStatus.Message, this only feeds the structured field.
+func (s *Service) missingCredentials(cfg *ChannelConfig, conn Connector) []string {
+	if err := conn.ValidateConfig(cfg); err == nil {
+		return nil
+	} else if msg := err.Error(); strings.Contains(msg, "缺少凭据") {
+		if idx := strings.LastIndex(msg, " "); idx >= 0 && idx+1 < len(msg) {
+			return []string{strings.TrimSpace(msg[idx+1:])}
+		}
+	}
+	return nil
+}
+
+// HealthOverview aggregates health for all configured channels.
+func (s *Service) HealthOverview(ctx context.Context) (HealthOverview, error) {
+	views, err := s.Channels(ctx)
+	if err != nil {
+		return HealthOverview{}, err
+	}
+	overview := HealthOverview{
+		OK:        true,
+		Enabled:   s.Enabled(),
+		Mock:      s.cfg.MockMode,
+		Channels:  make([]ChannelHealth, 0, len(views)),
+		CheckedAt: s.now().UTC().Format(time.RFC3339),
+	}
+	for _, v := range views {
+		status, err := s.Health(ctx, v.ID)
+		if err != nil {
+			status = HealthStatus{Platform: v.Platform, Enabled: v.Enabled, Status: HealthUnhealthy, Message: err.Error(), CheckedAt: overview.CheckedAt}
+		}
+		if !status.OK {
+			overview.OK = false
+		}
+		overview.Channels = append(overview.Channels, ChannelHealth{ID: v.ID, Platform: v.Platform, HealthStatus: status})
+	}
+	return overview, nil
 }
 
 // ---------- inbound callback handling ----------
@@ -543,6 +778,7 @@ func (s *Service) HandleCallback(ctx context.Context, channelID string, req Call
 	}
 	result, err := conn.HandleCallback(ctx, cfg, req)
 	if err != nil {
+		log.FromContext(ctx).Info("IM callback rejected", "channel", channelID, "platform", ch.Platform, "status", StatusOf(err), "errorCode", CodeOf(err))
 		return nil, err
 	}
 	if result == nil {
@@ -556,6 +792,9 @@ func (s *Service) HandleCallback(ctx context.Context, channelID string, req Call
 		if msg.ChatType == "" {
 			msg.ChatType = "single"
 		}
+		if msg.MsgType == "" {
+			msg.MsgType = MsgTypeText
+		}
 		if msg.ID == "" {
 			msg.ID = fallbackMessageID(msg)
 		}
@@ -563,10 +802,34 @@ func (s *Service) HandleCallback(ctx context.Context, channelID string, req Call
 			continue
 		}
 		if err := s.processInbound(ctx, cfg, msg); err != nil {
+			log.FromContext(ctx).Error(err, "IM inbound delivery failed", "channel", channelID, "platform", ch.Platform, "messageId", msg.ID, "errorCode", CodeOf(err), "status", StatusOf(err))
 			return nil, err
 		}
 	}
 	return result, nil
+}
+
+// handleLongInbound is the sink used by long-connection connectors. It applies
+// the same normalization and routing pipeline as HTTP callbacks.
+func (s *Service) handleLongInbound(ctx context.Context, cfg *ChannelConfig, msg Message) {
+	msg.ChannelID = cfg.ID
+	msg.Platform = cfg.Platform
+	msg.Text = strings.TrimSpace(msg.Text)
+	if msg.ChatType == "" {
+		msg.ChatType = "single"
+	}
+	if msg.MsgType == "" {
+		msg.MsgType = MsgTypeText
+	}
+	if msg.ID == "" {
+		msg.ID = fallbackMessageID(msg)
+	}
+	if msg.Text == "" {
+		return
+	}
+	if err := s.processInbound(ctx, cfg, msg); err != nil {
+		log.FromContext(ctx).Error(err, "IM long-connection inbound delivery failed", "channel", cfg.ID, "platform", cfg.Platform, "messageId", msg.ID, "errorCode", CodeOf(err), "status", StatusOf(err))
+	}
 }
 
 func fallbackMessageID(msg Message) string {
@@ -580,24 +843,43 @@ func (s *Service) processInbound(ctx context.Context, cfg *ChannelConfig, msg Me
 		return nil
 	}
 	if !senderAllowed(cfg.Whitelist, msg) {
-		log.FromContext(ctx).Info("IM inbound dropped: not whitelisted", "channel", cfg.ID, "sender", msg.SenderID)
+		log.FromContext(ctx).Info("IM inbound dropped", "channel", cfg.ID, "platform", cfg.Platform, "messageId", msg.ID, "sender", msg.SenderID, "reason", "not_whitelisted")
 		return nil
 	}
 	route, ok := matchRoute(cfg.Routes, msg)
 	if !ok {
-		log.FromContext(ctx).Info("IM inbound dropped: no matching route", "channel", cfg.ID, "sender", msg.SenderID)
+		log.FromContext(ctx).Info("IM inbound dropped", "channel", cfg.ID, "platform", cfg.Platform, "messageId", msg.ID, "sender", msg.SenderID, "reason", "no_matching_route")
 		return nil
 	}
-	if !s.limiter.allow("channel:"+cfg.ID, cfg.RateLimitPerMinute, s.now()) {
-		log.FromContext(ctx).Info("IM inbound dropped: rate limited", "channel", cfg.ID, "sender", msg.SenderID)
+	if !s.allowQuota(ctx, cfg.ID) {
+		log.FromContext(ctx).Info("IM inbound dropped", "channel", cfg.ID, "platform", cfg.Platform, "messageId", msg.ID, "sender", msg.SenderID, "reason", "quota_exceeded")
+		return nil
+	}
+	if !s.allowRate(ctx, "channel:"+cfg.ID, cfg.RateLimitPerMinute) {
+		log.FromContext(ctx).Info("IM inbound dropped", "channel", cfg.ID, "platform", cfg.Platform, "messageId", msg.ID, "sender", msg.SenderID, "reason", "rate_limited")
 		return nil
 	}
 	_, err, _ := s.flight.Do(key, func() (any, error) {
 		if s.dedup.seen(key, s.now()) {
 			return nil, nil
 		}
+		claimed := false
+		if guard := s.getSharedGuard(); guard != nil {
+			ok, err := guard.Claim(ctx, "inbound:"+key, s.now(), time.Hour)
+			if err != nil {
+				log.FromContext(ctx).Error(err, "IM shared dedup claim failed; falling back to local cache", "channel", cfg.ID, "messageId", msg.ID, "errorCode", CodeOf(err))
+			} else if !ok {
+				s.dedup.add(key, s.now())
+				return nil, nil
+			} else {
+				claimed = true
+			}
+		}
 		deliverer := s.Deliverer()
 		if deliverer == nil {
+			if claimed {
+				_ = s.getSharedGuard().Release(ctx, "inbound:"+key)
+			}
 			return nil, Errorf(http.StatusServiceUnavailable, "消息投递通道未就绪")
 		}
 		receipt, err := deliverer.DeliverInbound(ctx, InboundDelivery{
@@ -607,6 +889,11 @@ func (s *Service) processInbound(ctx context.Context, cfg *ChannelConfig, msg Me
 			Route:     route,
 		})
 		if err != nil {
+			if claimed {
+				if relErr := s.getSharedGuard().Release(ctx, "inbound:"+key); relErr != nil {
+					log.FromContext(ctx).Error(relErr, "IM shared dedup release failed", "channel", cfg.ID, "messageId", msg.ID)
+				}
+			}
 			return nil, err
 		}
 		s.dedup.add(key, s.now())
@@ -620,6 +907,7 @@ func (s *Service) processInbound(ctx context.Context, cfg *ChannelConfig, msg Me
 				SenderMatrixUserID: receipt.SenderMatrixUserID,
 				HumanName:          receipt.HumanName,
 				RouteName:          route.Name,
+				ReplyTarget:        msg.ReplyTarget,
 				UpdatedAt:          s.now().UTC().Format(time.RFC3339),
 			})
 		}
@@ -628,11 +916,33 @@ func (s *Service) processInbound(ctx context.Context, cfg *ChannelConfig, msg Me
 			Role:   "external",
 			Target: cfg.ID,
 			Action: "im_message_inbound",
-			Detail: fmt.Sprintf("platform=%s route=%s room=%s", cfg.Platform, route.Name, receipt.RoomID),
+			Detail: fmt.Sprintf("platform=%s route=%s room=%s msgType=%s", cfg.Platform, route.Name, receipt.RoomID, msg.MsgType),
 		})
 		return nil, nil
 	})
 	return err
+}
+
+func (s *Service) getSharedGuard() ReplayGuard {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.sharedGuard
+}
+
+// allowRate consults the shared guard first and falls back to the local
+// fixed-window limiter on error so a storage outage does not drop traffic.
+func (s *Service) allowRate(ctx context.Context, key string, limit int) bool {
+	if limit <= 0 {
+		return true
+	}
+	if guard := s.getSharedGuard(); guard != nil {
+		ok, err := guard.AllowRate(ctx, key, limit, s.now(), time.Minute)
+		if err == nil {
+			return ok
+		}
+		log.FromContext(ctx).Error(err, "IM shared rate limit failed; falling back to local limiter", "key", key)
+	}
+	return s.limiter.allow(key, limit, s.now())
 }
 
 func senderAllowed(w Whitelist, msg Message) bool {
@@ -699,12 +1009,13 @@ func (s *Service) addBinding(ctx context.Context, binding RoomBinding) {
 	for i := range st.Bindings {
 		b := &st.Bindings[i]
 		if b.RoomID == binding.RoomID && b.ChannelID == binding.ChannelID && b.ChatID == binding.ChatID {
-			if b.SenderID != binding.SenderID || b.SenderMatrixUserID != binding.SenderMatrixUserID || b.HumanName != binding.HumanName || b.RouteName != binding.RouteName || b.ChatType != binding.ChatType {
+			if b.SenderID != binding.SenderID || b.SenderMatrixUserID != binding.SenderMatrixUserID || b.HumanName != binding.HumanName || b.RouteName != binding.RouteName || b.ChatType != binding.ChatType || b.ReplyTarget != binding.ReplyTarget {
 				b.SenderID = binding.SenderID
 				b.SenderMatrixUserID = binding.SenderMatrixUserID
 				b.HumanName = binding.HumanName
 				b.RouteName = binding.RouteName
 				b.ChatType = binding.ChatType
+				b.ReplyTarget = binding.ReplyTarget
 				b.UpdatedAt = binding.UpdatedAt
 				changed = true
 			}
@@ -784,8 +1095,15 @@ func (s *Service) RelayFromMatrix(ctx context.Context, roomID, sender, body, eve
 		if b.ChatType != "group" {
 			target = OutboundTarget{ID: b.SenderID, Kind: "user"}
 		}
-		if _, err := s.sendWithRetry(ctx, conn, cfg, target, OutboundMessage{Text: text}); err != nil {
-			log.FromContext(ctx).Error(err, "IM relay from Matrix failed", "channel", b.ChannelID, "room", roomID)
+		if strings.TrimSpace(b.ReplyTarget) != "" {
+			target = OutboundTarget{ID: b.ReplyTarget, Kind: "reply"}
+		}
+		if !s.allowQuota(ctx, b.ChannelID) {
+			log.FromContext(ctx).Info("IM relay dropped", "channel", b.ChannelID, "room", roomID, "reason", "quota_exceeded")
+			continue
+		}
+		if _, err := s.sendText(ctx, conn, cfg, target, OutboundMessage{Text: text}); err != nil {
+			log.FromContext(ctx).Error(err, "IM relay from Matrix failed", "channel", b.ChannelID, "room", roomID, "eventId", eventID, "errorCode", CodeOf(err), "status", StatusOf(err))
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -805,6 +1123,102 @@ func (s *Service) RelayFromMatrix(ctx context.Context, roomID, sender, body, eve
 	return firstErr
 }
 
+// ---------- long connection management ----------
+
+func longConfigHash(cfg *ChannelConfig) string {
+	raw, _ := json.Marshal(cfg)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Service) longConnectionRunning(id string) bool {
+	s.longMu.Lock()
+	defer s.longMu.Unlock()
+	_, ok := s.longConns[id]
+	return ok
+}
+
+// syncLongConnectionsLocked reconciles long-connection (Stream) channels with
+// the given state: disabled/removed/changed channels are stopped, newly
+// enabled long-connection channels are started. Callers must hold stateMu.
+func (s *Service) syncLongConnectionsLocked(ctx context.Context, st *State) {
+	desired := map[string]*ChannelConfig{}
+	for id, ch := range st.Channels {
+		if ch == nil || !ch.Enabled {
+			continue
+		}
+		conn, err := s.connectorFor(ch.Platform)
+		if err != nil {
+			continue
+		}
+		if _, ok := conn.(LongConnector); !ok {
+			continue
+		}
+		if modeConn, ok := conn.(LongConnectionMode); !ok || !modeConn.UsesLongConnection(ch) {
+			continue
+		}
+		cfg, err := s.withCredentials(ctx, ch)
+		if err != nil {
+			log.FromContext(ctx).Error(err, "IM long connection credentials load failed", "channel", id, "platform", ch.Platform)
+			continue
+		}
+		desired[id] = cfg
+	}
+	s.longMu.Lock()
+	defer s.longMu.Unlock()
+	for id, running := range s.longConns {
+		cfg, ok := desired[id]
+		if !ok || longConfigHash(cfg) != running.hash {
+			running.cancel()
+			delete(s.longConns, id)
+			log.FromContext(ctx).Info("IM long connection stopped", "channel", id, "reason", "channel_changed")
+		}
+	}
+	for id, cfg := range desired {
+		if _, ok := s.longConns[id]; ok {
+			continue
+		}
+		conn, err := s.connectorFor(cfg.Platform)
+		if err != nil {
+			continue
+		}
+		lc, ok := conn.(LongConnector)
+		if !ok {
+			continue
+		}
+		childCtx, cancel := context.WithCancel(s.rootCtx)
+		s.longConns[id] = &longConnState{cancel: cancel, hash: longConfigHash(cfg)}
+		go func(id string, cfg *ChannelConfig, lc LongConnector, ctx context.Context) {
+			backoff := time.Second
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				err := lc.Start(ctx, cfg, func(msg Message) {
+					s.handleLongInbound(ctx, cfg, msg)
+				})
+				if ctx.Err() != nil {
+					return
+				}
+				if err != nil {
+					log.FromContext(ctx).Error(err, "IM long connection ended with error", "channel", id, "platform", cfg.Platform, "errorCode", CodeOf(err))
+				} else {
+					log.FromContext(ctx).Info("IM long connection ended; reconnecting", "channel", id, "platform", cfg.Platform)
+				}
+				select {
+				case <-time.After(backoff):
+				case <-ctx.Done():
+					return
+				}
+				if backoff < 30*time.Second {
+					backoff *= 2
+				}
+			}
+		}(id, cfg, lc, childCtx)
+		log.FromContext(ctx).Info("IM long connection started", "channel", id, "platform", cfg.Platform)
+	}
+}
+
 // ---------- outbound send ----------
 
 // Send delivers an explicit outbound notification to a channel target.
@@ -816,6 +1230,14 @@ func (s *Service) Send(ctx context.Context, channelID string, target OutboundTar
 	if strings.TrimSpace(target.ID) == "" {
 		return SendResult{}, Errorf(http.StatusBadRequest, "目标 ID 不能为空")
 	}
+	format := strings.ToLower(strings.TrimSpace(msg.Format))
+	switch format {
+	case "", FormatText, FormatMarkdown, FormatCard:
+	default:
+		return SendResult{}, Errorf(http.StatusBadRequest, "不支持的 format：%s", msg.Format)
+	}
+	msg.Format = format
+	msg.Text = text
 	st, err := s.cachedState(ctx)
 	if err != nil {
 		return SendResult{}, err
@@ -835,8 +1257,12 @@ func (s *Service) Send(ctx context.Context, channelID string, target OutboundTar
 	if err != nil {
 		return SendResult{}, err
 	}
-	res, err := s.sendWithRetry(ctx, conn, cfg, target, OutboundMessage{Text: text, ReplyTo: msg.ReplyTo})
+	if !s.allowQuota(ctx, channelID) {
+		return SendResult{}, Errorf(http.StatusTooManyRequests, "IM 通道消息额度已达上限")
+	}
+	res, err := s.sendText(ctx, conn, cfg, target, msg)
 	if err != nil {
+		log.FromContext(ctx).Error(err, "IM outbound send failed", "channel", channelID, "platform", ch.Platform, "targetKind", target.Kind, "errorCode", CodeOf(err), "status", StatusOf(err))
 		return SendResult{}, err
 	}
 	s.recordAudit(ctx, audit.Event{
@@ -844,9 +1270,37 @@ func (s *Service) Send(ctx context.Context, channelID string, target OutboundTar
 		Role:   "admin",
 		Target: channelID,
 		Action: "im_message_outbound",
-		Detail: fmt.Sprintf("platform=%s explicit=true", ch.Platform),
+		Detail: fmt.Sprintf("platform=%s explicit=true format=%s", ch.Platform, msg.Format),
 	})
 	return res, nil
+}
+
+// sendText splits long text according to the connector's platform limit and
+// delivers each chunk with bounded retries. It returns the last non-empty
+// message ID.
+func (s *Service) sendText(ctx context.Context, conn Connector, cfg *ChannelConfig, target OutboundTarget, msg OutboundMessage) (SendResult, error) {
+	chunks := SplitText(msg.Text, ConnectorMessageLimit(conn, cfg))
+	if len(chunks) == 0 {
+		chunks = []string{msg.Text}
+	}
+	var result SendResult
+	for i, chunk := range chunks {
+		part := msg
+		part.Text = chunk
+		if i > 0 {
+			// Only the first chunk keeps the card title; all chunks keep the
+			// requested format so markdown degrades consistently.
+			part.Title = ""
+		}
+		res, err := s.sendWithRetry(ctx, conn, cfg, target, part)
+		if err != nil {
+			return SendResult{}, err
+		}
+		if res.MessageID != "" {
+			result.MessageID = res.MessageID
+		}
+	}
+	return result, nil
 }
 
 func (s *Service) sendWithRetry(ctx context.Context, conn Connector, cfg *ChannelConfig, target OutboundTarget, msg OutboundMessage) (SendResult, error) {

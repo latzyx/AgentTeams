@@ -17,6 +17,7 @@ import (
 
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/httputil"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/service"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/taskpresentation"
 )
@@ -168,6 +169,41 @@ func (h *TaskHandler) CreateTask(w http.ResponseWriter, r *http.Request) {
 	} else {
 		existingTask = true
 	}
+	keepLease := false
+	if !existingTask && h.quota != nil && h.quota.Enabled() {
+		// Concurrency quota: active main tasks. A warn-only overage proceeds;
+		// a hard overage rejects the dispatch before any task is registered.
+		lease, exceeded, qerr := h.quota.Acquire(r.Context(), quota.AcquireRequest{
+			Subject:   quota.Subject{Kind: quota.KindTeam, Name: resolved.StorageTeam},
+			Team:      resolved.StorageTeam,
+			Dimension: quota.DimActiveMainTasks,
+			Quantity:  1,
+			Source:    "control-plane",
+			Ref:       "task:" + id,
+			Actor:     caller.Username,
+			Role:      caller.Role,
+			KeepRef:   true,
+		})
+		if qerr != nil {
+			writeQuotaFailure(w, qerr)
+			return
+		}
+		if exceeded != nil && exceeded.Hard {
+			writeQuotaExceeded(w, exceeded)
+			return
+		}
+		if lease != nil {
+			// Release the reservation if creation fails before the task is
+			// registered (only the successful response keeps it held until
+			// completion/cancellation or the reservation TTL).
+			keepLease = false
+			defer func() {
+				if !keepLease {
+					_ = lease.Release(context.Background())
+				}
+			}()
+		}
+	}
 	event.Tasks = []mainTaskRequest{{TaskID: id, Title: input.Title, Spec: input.Spec}}
 	files := captured.files
 	if !existingTask && len(files) > 0 {
@@ -226,6 +262,7 @@ func (h *TaskHandler) CreateTask(w http.ResponseWriter, r *http.Request) {
 		nextAction = "Task registered. Planning continues in its Task room; end this intake turn. Do not plan here or send another handoff."
 	}
 	resource := publicTaskResource(id, resolved.StorageTeam, task)
+	keepLease = true
 	httputil.WriteJSON(w, status, struct {
 		SourceEventID string                 `json:"sourceEventId"`
 		Task          taskResource           `json:"task"`

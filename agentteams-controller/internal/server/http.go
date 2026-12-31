@@ -23,6 +23,7 @@ import (
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/matrix"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/proxy"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/runtimeconfig"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/runtimeconfig/hermes"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/runtimeconfig/openclaw"
@@ -62,6 +63,7 @@ type ServerDeps struct {
 	Provisioner           *service.Provisioner // for Matrix token refresh
 	Enterprise            *enterprise.Service  // enterprise edition API (SSO/org, sessions, releases, MCP grants, cloud)
 	IM                    *im.Service          // configurable IM channels (feature flag AGENTTEAMS_IM_ENABLED=1)
+	Quota                 *quota.Service       // unified quota and usage (feature flag AGENTTEAMS_QUOTA_ENABLED=1)
 
 	AdminPasswordRotation *credentials.AdminPasswordRotation
 
@@ -441,6 +443,8 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 
 	// --- Tasks ---
 	taskHandler := NewTaskHandler(deps.Client, deps.Namespace, deps.OSS, deps.MatrixClient)
+	taskHandler.quota = deps.Quota
+	rh.quota = deps.Quota
 	roomFiles := taskHandler.roomFiles(deps.MatrixConfig.ServerURL)
 	mux.HandleFunc("POST /api/v1/room-files", roomFiles)
 	mux.HandleFunc("GET /api/v1/room-files/{scope}/{id}", roomFiles)
@@ -767,7 +771,20 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 		mux.Handle("PUT /api/v1/im/channels/{id}", mw.Authenticate(http.HandlerFunc(imh.PutChannel)))
 		mux.Handle("DELETE /api/v1/im/channels/{id}", mw.Authenticate(http.HandlerFunc(imh.DeleteChannel)))
 		mux.Handle("GET /api/v1/im/channels/{id}/health", mw.Authenticate(http.HandlerFunc(imh.ChannelHealth)))
+		mux.Handle("GET /api/v1/im/health", mw.Authenticate(http.HandlerFunc(imh.HealthOverview)))
+		mux.Handle("POST /api/v1/im/channels/reload", mw.Authenticate(http.HandlerFunc(imh.ReloadChannels)))
 		mux.Handle("POST /api/v1/im/messages", mw.Authenticate(http.HandlerFunc(imh.SendMessage)))
+	}
+
+	// --- Unified quota and usage (feature flag, default off) ---
+	if deps.Quota != nil && deps.Quota.Enabled() {
+		qh := newQuotaHandler(deps.Quota)
+		mux.Handle("GET /api/v1/quotas/status", mw.RequireAuthz(authpkg.ActionGet, "quota", nil)(http.HandlerFunc(qh.Status)))
+		mux.Handle("GET /api/v1/quotas/{subjectKind}/{name}", mw.RequireAuthz(authpkg.ActionGet, "quota", nil)(http.HandlerFunc(qh.GetPolicy)))
+		mux.Handle("PUT /api/v1/quotas/{subjectKind}/{name}", mw.RequireAuthz(authpkg.ActionUpdate, "quota", nil)(http.HandlerFunc(qh.PutPolicy)))
+		mux.Handle("POST /api/v1/quotas/reconcile", mw.RequireAuthz(authpkg.ActionUpdate, "quota", nil)(http.HandlerFunc(qh.Reconcile)))
+		mux.Handle("POST /api/v1/quotas/metering/gateway", mw.RequireAuthz(authpkg.ActionUpdate, "quota", nil)(http.HandlerFunc(qh.GatewayMetering)))
+		mux.Handle("GET /api/v1/usage", mw.RequireAuthz(authpkg.ActionList, "usage", nil)(http.HandlerFunc(qh.Usage)))
 	}
 
 	// --- Enterprise edition API ---

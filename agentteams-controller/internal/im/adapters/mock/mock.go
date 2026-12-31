@@ -25,6 +25,8 @@ func init() {
 type SentMessage struct {
 	Target map[string]string `json:"target"`
 	Text   string            `json:"text"`
+	Title  string            `json:"title,omitempty"`
+	Format string            `json:"format,omitempty"`
 	At     time.Time         `json:"at"`
 }
 
@@ -44,24 +46,30 @@ func (c *Connector) ValidateConfig(cfg *im.ChannelConfig) error {
 }
 
 type inboundPayload struct {
-	Messages   []mockMessage `json:"messages"`
-	MessageID  string        `json:"messageId"`
-	SenderID   string        `json:"senderId"`
-	SenderName string        `json:"senderName"`
-	ChatID     string        `json:"chatId"`
-	ChatType   string        `json:"chatType"`
-	Text       string        `json:"text"`
-	Timestamp  int64         `json:"timestamp"`
+	Messages    []mockMessage        `json:"messages"`
+	MessageID   string               `json:"messageId"`
+	SenderID    string               `json:"senderId"`
+	SenderName  string               `json:"senderName"`
+	ChatID      string               `json:"chatId"`
+	ChatType    string               `json:"chatType"`
+	MsgType     string               `json:"msgType"`
+	Text        string               `json:"text"`
+	Media       []im.MediaAttachment `json:"media"`
+	ReplyTarget string               `json:"replyTarget"`
+	Timestamp   int64                `json:"timestamp"`
 }
 
 type mockMessage struct {
-	MessageID  string `json:"messageId"`
-	SenderID   string `json:"senderId"`
-	SenderName string `json:"senderName"`
-	ChatID     string `json:"chatId"`
-	ChatType   string `json:"chatType"`
-	Text       string `json:"text"`
-	Timestamp  int64  `json:"timestamp"`
+	MessageID   string                 `json:"messageId"`
+	SenderID    string                 `json:"senderId"`
+	SenderName  string                 `json:"senderName"`
+	ChatID      string                 `json:"chatId"`
+	ChatType    string                 `json:"chatType"`
+	MsgType     string                 `json:"msgType"`
+	Text        string                 `json:"text"`
+	Media       []im.MediaAttachment   `json:"media"`
+	ReplyTarget string                 `json:"replyTarget"`
+	Timestamp   int64                  `json:"timestamp"`
 }
 
 func (c *Connector) HandleCallback(_ context.Context, cfg *im.ChannelConfig, req im.CallbackRequest) (*im.CallbackResult, error) {
@@ -84,13 +92,16 @@ func (c *Connector) HandleCallback(_ context.Context, cfg *im.ChannelConfig, req
 	list := payload.Messages
 	if len(list) == 0 && (payload.Text != "" || payload.SenderID != "") {
 		list = []mockMessage{{
-			MessageID:  payload.MessageID,
-			SenderID:   payload.SenderID,
-			SenderName: payload.SenderName,
-			ChatID:     payload.ChatID,
-			ChatType:   payload.ChatType,
-			Text:       payload.Text,
-			Timestamp:  payload.Timestamp,
+			MessageID:   payload.MessageID,
+			SenderID:    payload.SenderID,
+			SenderName:  payload.SenderName,
+			ChatID:      payload.ChatID,
+			ChatType:    payload.ChatType,
+			MsgType:     payload.MsgType,
+			Text:        payload.Text,
+			Media:       payload.Media,
+			ReplyTarget: payload.ReplyTarget,
+			Timestamp:   payload.Timestamp,
 		}}
 	}
 	result := &im.CallbackResult{Status: http.StatusOK, ContentType: "application/json", Body: []byte(`{"ok":true}`)}
@@ -104,13 +115,16 @@ func (c *Connector) HandleCallback(_ context.Context, cfg *im.ChannelConfig, req
 			chatType = "single"
 		}
 		result.Messages = append(result.Messages, im.Message{
-			ID:         m.MessageID,
-			SenderID:   m.SenderID,
-			SenderName: m.SenderName,
-			ChatID:     chatID,
-			ChatType:   im.NormalizeChatType(chatType),
-			Text:       m.Text,
-			Timestamp:  m.Timestamp,
+			ID:          m.MessageID,
+			SenderID:    m.SenderID,
+			SenderName:  m.SenderName,
+			ChatID:      chatID,
+			ChatType:    im.NormalizeChatType(chatType),
+			MsgType:     m.MsgType,
+			Text:        m.Text,
+			Media:       m.Media,
+			ReplyTarget: m.ReplyTarget,
+			Timestamp:   m.Timestamp,
 		})
 	}
 	return result, nil
@@ -121,11 +135,14 @@ func (c *Connector) Send(_ context.Context, _ *im.ChannelConfig, target im.Outbo
 		return im.SendResult{}, im.Errorf(http.StatusBadRequest, "消息内容不能为空")
 	}
 	c.mu.Lock()
-	c.sent = append(c.sent, SentMessage{Target: map[string]string{"id": target.ID, "kind": target.Kind}, Text: msg.Text, At: time.Now().UTC()})
+	c.sent = append(c.sent, SentMessage{Target: map[string]string{"id": target.ID, "kind": target.Kind}, Text: msg.Text, Title: msg.Title, Format: msg.Format, At: time.Now().UTC()})
 	count := len(c.sent)
 	c.mu.Unlock()
 	return im.SendResult{MessageID: fmt.Sprintf("mock-%d", count)}, nil
 }
+
+// MaxMessageBytes bounds mock outbound chunking.
+func (c *Connector) MaxMessageBytes(_ *im.ChannelConfig) int { return 4096 }
 
 // Sent returns a copy of all outbound mock sends (test helper).
 func (c *Connector) Sent() []SentMessage {

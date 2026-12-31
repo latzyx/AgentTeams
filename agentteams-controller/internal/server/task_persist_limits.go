@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net/url"
 	"time"
 
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
 )
 
 func deadlineExpired(value string, now time.Time) bool {
@@ -16,12 +18,12 @@ func deadlineExpired(value string, now time.Time) bool {
 
 func persistStopped(watch map[string]any, now time.Time) bool {
 	deadline := coordinationString(watch, "deadline")
-	return watch["state"] == "budget_reached" || (deadline != "" && deadlineExpired(deadline, now))
+	return watch["state"] == "budget_reached" || watch["state"] == "quota_paused" || (deadline != "" && deadlineExpired(deadline, now))
 }
 
 func persistView(task map[string]any) map[string]any {
 	watch := coordinationMap(task, "persist")
-	if watch["state"] != "budget_reached" && persistStopped(watch, time.Now()) {
+	if watch["state"] != "budget_reached" && watch["state"] != "quota_paused" && persistStopped(watch, time.Now()) {
 		watch = maps.Clone(watch)
 		watch["state"] = "expired"
 	}
@@ -90,7 +92,49 @@ func (h *TaskHandler) checkPersistBudget(ctx context.Context, caller *authpkg.Ca
 	if len(seen) != 0 {
 		return
 	}
+	previous, _ := nonnegativeMetric(watch, "tokensUsed")
 	applyPersistUsage(watch, rows)
+	h.applyQuotaToPersist(ctx, caller, task, watch, id, previous)
+}
+
+// applyQuotaToPersist meters the task's Langfuse token total into the unified
+// quota ledger and pauses new work when the owning Team's token quota is
+// exhausted with a pause/throttle overage. Task-level maxTokens/deadline keep
+// their existing budget_reached/expired semantics; the two coexist and the
+// first reached wins.
+func (h *TaskHandler) applyQuotaToPersist(ctx context.Context, caller *authpkg.CallerIdentity, task, watch map[string]any, id string, previous int64) {
+	if h.quota == nil || !h.quota.Enabled() || watch["state"] == "usage_unavailable" {
+		return
+	}
+	total, _ := nonnegativeMetric(watch, "tokensUsed")
+	team := coordinationString(task, "team_id")
+	if team == "" {
+		team = caller.Team
+	}
+	if team == "" {
+		return
+	}
+	if total > previous {
+		_, _, _ = h.quota.Record(ctx, quota.RecordRequest{
+			EventID:   fmt.Sprintf("persist:%s:%d", id, int64(total)),
+			Subject:   quota.Subject{Kind: quota.KindTeam, Name: team},
+			Team:      team,
+			Dimension: quota.DimTokens,
+			Quantity:  int64(total - previous),
+			Source:    "langfuse",
+			Ref:       "task:" + id,
+			Actor:     caller.Username,
+			Role:      caller.Role,
+		})
+	}
+	status, err := h.quota.Status(ctx, quota.Subject{Kind: quota.KindTeam, Name: team}, team)
+	if err != nil {
+		return
+	}
+	if ds, ok := status.Dimensions[quota.DimTokens]; ok && ds.State == "exceeded" &&
+		(ds.Overage == quota.OveragePause || ds.Overage == quota.OverageThrottle || ds.Overage == quota.OverageBlock) {
+		watch["state"] = "quota_paused"
+	}
 }
 
 func applyPersistUsage(watch map[string]any, rows []map[string]any) {

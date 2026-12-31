@@ -48,6 +48,10 @@ created by optional components.
 | `agentteams-config/{workers,teams,humans}/…`, `agentteams-config/packages/…` | Controller | Resource manifests and package archives (`agentteams-controller/internal/config/config.go`; `agentteams-controller/internal/executor/package.go`) |
 | `humans/<name>/files/…`, `.trash/`, `.uploads/`, `.control/…` | Controller human file API | `.control/` holds quota/trash/presign/lock state (`agentteams-controller/internal/server/human_files_handler.go`) |
 | `control/coordination/{pending,completed}/…`, `control/task-native/…` | Controller | durable Matrix delivery queue and native-operation idempotency ledger (`agentteams-controller/internal/server/coordination_outbox.go`; `agentteams-controller/internal/server/task_native_operation.go`) |
+| `quota/policies/<Kind>/<name>.json` | Controller quota API (`AGENTTEAMS_QUOTA_ENABLED=1`) | Per-subject quota policy document with `revision` revision guard and ETag conditional PUT; see `docs/design/quota.md`. |
+| `quota/ledgers/<Kind>/<name>.json` | Controller quota engine | Per-subject usage ledger (window buckets + in-flight reservations) updated with ETag conditional writes; shared across controller replicas. |
+| `quota/events/<YYYY-MM-DD>/<eventId>.json` | Controller / model gateway metering | Idempotent usage events (one object per event, If-None-Match create); source of `GET /api/v1/usage`. |
+| `quota/lease-refs/<hash>.json` | Controller quota engine | Durable lease references so a Task/Worker lifecycle can release a reservation by id. |
 | `enterprise/state.json` | Controller (enterprise API, opt-in) | Single enterprise state document (organization, policies, endpoints, cloud registries, autoscale policy) written with ETag conditional PUT (`agentteams-controller/internal/enterprise/store.go`). Temporary non-CRD model; see `docs/design/enterprise.md`. |
 | `enterprise/secrets/<ref>.json` | Controller (enterprise API, opt-in) | Write-only Endpoint Worker invocation keys referenced by `enterprise/state.json` (`agentteams-controller/internal/enterprise/secrets.go`). |
 | `im/state.json` | Controller (IM channels, opt-in) | Single IM channel configuration document (channels without credential values, room reply bindings) written with ETag conditional PUT (`agentteams-controller/internal/im/store.go`). See `docs/design/im-integration.md`. |
@@ -70,6 +74,7 @@ live status or replace a database or cluster backup.
 |---|---|
 | Bucket loss | Restore the bucket, including task metadata, artifacts and delivery records from a consistent point. Verify references and pending work before restarting writers. |
 | Enterprise state loss | When the enterprise API is enabled, restore `enterprise/state.json` **and** `enterprise/secrets/` together from the same bucket point; a state document with missing secret objects breaks Worker invocation key lookup. |
+| Quota state loss | When `AGENTTEAMS_QUOTA_ENABLED=1`, restore the `quota/` prefix from the same bucket point. Losing ledgers resets counters (fail-open risk for hard limits until re-metered); policies can be re-applied through `PUT /api/v1/quotas/{subjectKind}/{name}` or re-imported. |
 | IM channel state loss | When `AGENTTEAMS_IM_ENABLED=1`, restore `im/state.json` **and** `im/secrets/` together from the same bucket point (or re-seed from `AGENTTEAMS_IM_CONFIG` / `AGENTTEAMS_IM_CHANNELS`); missing secret objects leave channels unconfigured and callbacks fail closed. |
 | Embedded volume loss | Restore the Controller database and any other services sharing that volume. Check the actual mounts before assuming MinIO or Matrix data survived. |
 | Cluster resource loss | Recover resources and their backing secrets from the cluster backup. Verify identities against the object keys before reconciling. |

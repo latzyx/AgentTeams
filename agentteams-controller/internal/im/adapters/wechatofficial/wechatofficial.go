@@ -82,14 +82,86 @@ func (c *Connector) ValidateConfig(cfg *im.ChannelConfig) error {
 }
 
 type xmlMessage struct {
-	XMLName    xml.Name `xml:"xml"`
-	ToUserName string   `xml:"ToUserName"`
-	FromUser   string   `xml:"FromUserName"`
-	CreateTime int64    `xml:"CreateTime"`
-	MsgType    string   `xml:"MsgType"`
-	Content    string   `xml:"Content"`
-	MsgID      string   `xml:"MsgId"`
-	Encrypt    string   `xml:"Encrypt"`
+	XMLName     xml.Name `xml:"xml"`
+	ToUserName  string   `xml:"ToUserName"`
+	FromUser    string   `xml:"FromUserName"`
+	CreateTime  int64    `xml:"CreateTime"`
+	MsgType     string   `xml:"MsgType"`
+	Content     string   `xml:"Content"`
+	MsgID       string   `xml:"MsgId"`
+	Encrypt     string   `xml:"Encrypt"`
+	PicURL      string   `xml:"PicUrl"`
+	MediaID     string   `xml:"MediaId"`
+	Format      string   `xml:"Format"`
+	Recognition string   `xml:"Recognition"`
+	Title       string   `xml:"Title"`
+	Description string   `xml:"Description"`
+	URL         string   `xml:"Url"`
+	LocationX   string   `xml:"Location_X"`
+	LocationY   string   `xml:"Location_Y"`
+	Label       string   `xml:"Label"`
+	Event       string   `xml:"Event"`
+	EventKey    string   `xml:"EventKey"`
+}
+
+func decodeMessage(m xmlMessage) im.Message {
+	msg := im.Message{
+		ID:        m.MsgID,
+		SenderID:  m.FromUser,
+		ChatID:    m.FromUser,
+		ChatType:  "single",
+		Timestamp: m.CreateTime,
+		Raw:       map[string]any{"toUser": m.ToUserName},
+	}
+	switch strings.ToLower(strings.TrimSpace(m.MsgType)) {
+	case "text":
+		msg.MsgType = im.MsgTypeText
+		msg.Text = m.Content
+	case "image":
+		msg.MsgType = im.MsgTypeImage
+		msg.Text = "[图片]"
+		msg.Media = []im.MediaAttachment{{Type: "image", URL: m.PicURL, MediaID: m.MediaID}}
+	case "voice":
+		msg.MsgType = im.MsgTypeVoice
+		msg.Text = "[语音]"
+		if r := strings.TrimSpace(m.Recognition); r != "" {
+			msg.Text = "[语音] " + r
+		}
+		msg.Media = []im.MediaAttachment{{Type: "voice", MediaID: m.MediaID, MimeType: m.Format}}
+	case "video", "shortvideo":
+		msg.MsgType = im.MsgTypeVideo
+		msg.Text = "[视频]"
+		msg.Media = []im.MediaAttachment{{Type: "video", MediaID: m.MediaID, MimeType: m.Format}}
+	case "location":
+		msg.MsgType = im.MsgTypeLocation
+		label := strings.TrimSpace(m.Label)
+		if label == "" {
+			label = "位置"
+		}
+		msg.Text = "[位置] " + label + " (" + m.LocationX + "," + m.LocationY + ")"
+	case "link":
+		msg.MsgType = im.MsgTypeLink
+		msg.Text = strings.TrimSpace("[链接] " + m.Title + " " + m.URL)
+	case "event":
+		msg.MsgType = im.MsgTypeEvent
+		ev := strings.TrimSpace(m.Event)
+		if ev == "" {
+			ev = "unknown"
+		}
+		text := "[事件] " + ev
+		if key := strings.TrimSpace(m.EventKey); key != "" {
+			text += " " + key
+		}
+		msg.Text = text
+	default:
+		msg.MsgType = im.MsgTypeUnsupported
+		rawType := strings.TrimSpace(m.MsgType)
+		if rawType == "" {
+			rawType = "unknown"
+		}
+		msg.Text = "[暂不支持的消息类型：" + rawType + "]"
+	}
+	return msg
 }
 
 func (c *Connector) HandleCallback(_ context.Context, cfg *im.ChannelConfig, req im.CallbackRequest) (*im.CallbackResult, error) {
@@ -159,18 +231,11 @@ func (c *Connector) HandleCallback(_ context.Context, cfg *im.ChannelConfig, req
 		return nil, im.Errorf(http.StatusBadRequest, "微信公众号消息 XML 解析失败")
 	}
 	result := &im.CallbackResult{Status: http.StatusOK, ContentType: "text/plain", Body: []byte("success")}
-	if !strings.EqualFold(msgXML.MsgType, "text") || strings.TrimSpace(msgXML.Content) == "" {
+	msg := decodeMessage(msgXML)
+	if strings.TrimSpace(msg.Text) == "" {
 		return result, nil
 	}
-	result.Messages = []im.Message{{
-		ID:        msgXML.MsgID,
-		SenderID:  msgXML.FromUser,
-		ChatID:    msgXML.FromUser,
-		ChatType:  "single",
-		Text:      msgXML.Content,
-		Timestamp: msgXML.CreateTime,
-		Raw:       map[string]any{"toUser": msgXML.ToUserName},
-	}}
+	result.Messages = []im.Message{msg}
 	return result, nil
 }
 
@@ -181,13 +246,24 @@ type tokenResponse struct {
 	ExpiresIn   int    `json:"expires_in"`
 }
 
+func (c *Connector) tokenCacheKey(cfg *im.ChannelConfig) string {
+	return apiBase(cfg) + "|" + cred(cfg, "appId") + "|" + cred(cfg, "appSecret")
+}
+
+func (c *Connector) invalidateToken(cfg *im.ChannelConfig) {
+	c.mu.Lock()
+	delete(c.tokens, c.tokenCacheKey(cfg))
+	c.mu.Unlock()
+}
+
 func (c *Connector) accessToken(ctx context.Context, cfg *im.ChannelConfig) (string, error) {
-	cacheKey := apiBase(cfg) + "|" + cred(cfg, "appId") + "|" + cred(cfg, "appSecret")
+	cacheKey := c.tokenCacheKey(cfg)
 	c.mu.Lock()
 	if c.tokens != nil {
 		if entry, ok := c.tokens[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+			token := entry.token
 			c.mu.Unlock()
-			return entry.token, nil
+			return token, nil
 		}
 	}
 	c.mu.Unlock()
@@ -231,29 +307,48 @@ func (c *Connector) Send(ctx context.Context, cfg *im.ChannelConfig, target im.O
 	if strings.TrimSpace(target.ID) == "" {
 		return im.SendResult{}, im.Errorf(http.StatusBadRequest, "目标 openid 不能为空")
 	}
-	token, err := c.accessToken(ctx, cfg)
-	if err != nil {
-		return im.SendResult{}, err
-	}
 	payload, _ := json.Marshal(map[string]any{
 		"touser":  target.ID,
 		"msgtype": "text",
-		"text":    map[string]any{"content": msg.Text},
+		"text":    map[string]any{"content": im.OutboundText(msg)},
 	})
-	endpoint := apiBase(cfg) + "/cgi-bin/message/custom/send?access_token=" + url.QueryEscape(token)
-	body, err := c.doPost(ctx, endpoint, payload)
-	if err != nil {
-		return im.SendResult{}, err
+	for attempt := 0; attempt < 2; attempt++ {
+		token, err := c.accessToken(ctx, cfg)
+		if err != nil {
+			return im.SendResult{}, err
+		}
+		endpoint := apiBase(cfg) + "/cgi-bin/message/custom/send?access_token=" + url.QueryEscape(token)
+		body, err := c.doPost(ctx, endpoint, payload)
+		if err != nil {
+			return im.SendResult{}, err
+		}
+		var resp tokenResponse
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return im.SendResult{}, im.Errorf(http.StatusBadGateway, "微信公众号发送响应无效")
+		}
+		if resp.ErrCode != 0 {
+			if attempt == 0 && isTokenExpiredCode(resp.ErrCode) {
+				c.invalidateToken(cfg)
+				continue
+			}
+			return im.SendResult{}, im.Errorf(http.StatusBadGateway, "微信公众号发送失败：%d %s", resp.ErrCode, resp.ErrMsg)
+		}
+		return im.SendResult{}, nil
 	}
-	var resp tokenResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return im.SendResult{}, im.Errorf(http.StatusBadGateway, "微信公众号发送响应无效")
-	}
-	if resp.ErrCode != 0 {
-		return im.SendResult{}, im.Errorf(http.StatusBadGateway, "微信公众号发送失败：%d %s", resp.ErrCode, resp.ErrMsg)
-	}
-	return im.SendResult{}, nil
+	return im.SendResult{}, im.Errorf(http.StatusBadGateway, "微信公众号发送失败：令牌刷新后仍鉴权失败")
 }
+
+func isTokenExpiredCode(code int) bool {
+	switch code {
+	case 40001, 40014, 42001:
+		return true
+	default:
+		return false
+	}
+}
+
+// MaxMessageBytes enforces the WeChat customer-service text limit (2048 bytes).
+func (c *Connector) MaxMessageBytes(_ *im.ChannelConfig) int { return 2048 }
 
 func (c *Connector) doGet(ctx context.Context, target string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)

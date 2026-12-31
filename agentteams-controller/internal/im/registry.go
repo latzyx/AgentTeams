@@ -36,9 +36,9 @@ type Connector interface {
 }
 
 // LongConnector is an optional extension for platforms whose receive path is
-// a persistent connection (for example DingTalk Stream mode). Built-in
-// adapters do not implement it; the interface exists so such a mode can be
-// added without changing the service.
+// a persistent connection (for example DingTalk Stream mode). A connector that
+// implements it must also implement LongConnectionMode so the service only
+// starts a connection for channels configured to use it.
 type LongConnector interface {
 	Connector
 	Start(ctx context.Context, cfg *ChannelConfig, sink func(Message)) error

@@ -1,11 +1,14 @@
 package im
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/audit"
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
 )
 
@@ -30,6 +33,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writeError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	message := "服务器内部错误"
+	code := ErrorCode(status)
 	if err != nil {
 		var coded *Error
 		if errors.As(err, &coded) {
@@ -37,18 +41,27 @@ func writeError(w http.ResponseWriter, err error) {
 				status = coded.Status
 			}
 			message = coded.Message
+			code = CodeOf(err)
 		} else {
 			status = StatusOf(err)
+			code = ErrorCode(status)
 			if status == http.StatusBadGateway {
 				message = "上游 IM 平台请求失败"
 			}
 		}
 	}
-	writeJSON(w, status, map[string]string{"error": message})
+	writeJSON(w, status, map[string]string{"error": message, "code": code})
 }
 
 func decodeAdminJSON(r *http.Request, dst any) error {
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxAdminBody))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxAdminBody+1))
+	if err != nil {
+		return Errorf(http.StatusBadRequest, "读取请求失败")
+	}
+	if len(raw) > maxAdminBody {
+		return Errorf(http.StatusRequestEntityTooLarge, "请求体过大")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	if err := dec.Decode(dst); err != nil {
 		return Errorf(http.StatusBadRequest, "请求格式无效")
 	}
@@ -104,10 +117,12 @@ func (h *Handler) Options(w http.ResponseWriter, r *http.Request) {
 		platforms = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":      h.svc.Enabled(),
-		"mock":         h.svc.Config().MockMode,
-		"platforms":    platforms,
-		"callbackBase": h.svc.Config().CallbackBase,
+		"enabled":        h.svc.Enabled(),
+		"mock":           h.svc.Config().MockMode,
+		"platforms":      platforms,
+		"callbackBase":   h.svc.Config().CallbackBase,
+		"reloadable":     h.svc.Config().ConfigFile != "" || h.svc.Config().ChannelsJSON != "",
+		"maxMessageBody": maxMessageBodyLen,
 	})
 }
 
@@ -192,18 +207,55 @@ func (h *Handler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		ChannelID string         `json:"channelId"`
 		Target    OutboundTarget `json:"target"`
 		Text      string         `json:"text"`
+		Title     string         `json:"title,omitempty"`
+		Format    string         `json:"format,omitempty"`
 		ReplyTo   string         `json:"replyTo,omitempty"`
 	}
 	if err := decodeAdminJSON(r, &body); err != nil {
 		writeError(w, err)
 		return
 	}
-	result, err := h.svc.Send(r.Context(), body.ChannelID, body.Target, OutboundMessage{Text: body.Text, ReplyTo: body.ReplyTo}, actorName(caller))
+	result, err := h.svc.Send(r.Context(), body.ChannelID, body.Target, OutboundMessage{Text: body.Text, Title: body.Title, Format: body.Format, ReplyTo: body.ReplyTo}, actorName(caller))
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "messageId": result.MessageID})
+}
+
+// ReloadChannels handles POST /api/v1/im/channels/reload: it re-reads the
+// startup config file/env and upserts its channels.
+func (h *Handler) ReloadChannels(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	count, err := h.svc.Reload(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	h.svc.recordAudit(r.Context(), audit.Event{
+		Who:    actorName(caller),
+		Role:   "admin",
+		Target: "im",
+		Action: "im_channels_reload",
+		Detail: fmt.Sprintf("channels=%d", count),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "channels": count})
+}
+
+// HealthOverview handles GET /api/v1/im/health.
+func (h *Handler) HealthOverview(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireAdmin(w, r); !ok {
+		return
+	}
+	overview, err := h.svc.HealthOverview(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, overview)
 }
 
 // Callback handles GET/POST /api/v1/im/webhook/{id}. Authentication is the

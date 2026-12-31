@@ -119,6 +119,7 @@ func (h *TaskHandler) CancelMainTask(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 503, "cancellation saved; retry unchanged reason for its receipt")
 			return
 		}
+		h.releaseTaskQuota(r.Context(), id)
 		httputil.WriteJSON(w, 200, struct {
 			Task         taskResource         `json:"task"`
 			Cancellation mainTaskCancellation `json:"cancellation"`

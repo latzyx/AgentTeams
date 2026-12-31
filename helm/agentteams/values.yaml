@@ -296,6 +296,14 @@ controller:
       rootDepartment: 1
       redirectURL: ""
       syncIntervalSeconds: 0
+  # Unified quota and usage (opt-in, default off: existing behaviour unchanged).
+  # See docs/design/quota.md. Policies default to warn overage; hard limits
+  # (throttle/pause/block) are enabled per limit by an administrator.
+  quota:
+    enabled: false
+    org: "default"
+    reservationTTLHours: 72
+    policyCacheMs: 2000
   timezone: "Asia/Shanghai"
   uninstallHook:
     # When enabled, helm uninstall first runs a Job that deletes all

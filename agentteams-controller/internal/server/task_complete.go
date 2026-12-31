@@ -331,6 +331,9 @@ func (h *TaskHandler) writeTaskCompletion(w http.ResponseWriter, r *http.Request
 		_ = h.reconcileTaskCancellation(r.Context(), key)
 	}
 	notification := h.flushTaskNotification(r.Context(), key, "completed")
+	if task["task_kind"] == "main" {
+		h.releaseTaskQuota(r.Context(), id)
+	}
 	httputil.WriteJSON(w, 200, struct {
 		Task         taskResource           `json:"task"`
 		Notification taskNotificationStatus `json:"notification"`

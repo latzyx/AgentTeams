@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -98,15 +100,112 @@ func (c *Connector) ValidateConfig(cfg *im.ChannelConfig) error {
 }
 
 type callbackEnvelope struct {
-	XMLName    xml.Name `xml:"xml"`
-	ToUserName string   `xml:"ToUserName"`
-	FromUser   string   `xml:"FromUserName"`
-	CreateTime int64    `xml:"CreateTime"`
-	MsgType    string   `xml:"MsgType"`
-	Content    string   `xml:"Content"`
-	MsgID      string   `xml:"MsgId"`
-	AgentID    string   `xml:"AgentID"`
-	ChatID     string   `xml:"ChatId"`
+	XMLName     xml.Name `xml:"xml"`
+	ToUserName  string   `xml:"ToUserName"`
+	FromUser    string   `xml:"FromUserName"`
+	CreateTime  int64    `xml:"CreateTime"`
+	MsgType     string   `xml:"MsgType"`
+	Content     string   `xml:"Content"`
+	MsgID       string   `xml:"MsgId"`
+	AgentID     string   `xml:"AgentID"`
+	ChatID      string   `xml:"ChatId"`
+	PicURL      string   `xml:"PicUrl"`
+	MediaID     string   `xml:"MediaId"`
+	Format      string   `xml:"Format"`
+	Recognition string   `xml:"Recognition"`
+	ThumbMedia  string   `xml:"ThumbMediaId"`
+	FileName    string   `xml:"FileName"`
+	FileSize    int64    `xml:"FileSize"`
+	Title       string   `xml:"Title"`
+	Description string   `xml:"Description"`
+	URL         string   `xml:"Url"`
+	LocationX   string   `xml:"Location_X"`
+	LocationY   string   `xml:"Location_Y"`
+	Label       string   `xml:"Label"`
+	Event       string   `xml:"Event"`
+	EventKey    string   `xml:"EventKey"`
+}
+
+// decodeMessage normalizes every supported WeCom message type into the
+// unified model. Non-text messages get a readable placeholder so routing and
+// delivery still work; unknown types degrade to an explicit unsupported
+// placeholder instead of being silently dropped.
+func decodeMessage(m callbackEnvelope) im.Message {
+	msg := im.Message{
+		ID:         m.MsgID,
+		SenderID:   m.FromUser,
+		ChatID:     m.FromUser,
+		ChatType:   "single",
+		Timestamp:  m.CreateTime,
+		SenderName: "",
+		Raw:        map[string]any{"toUser": m.ToUserName, "agentId": m.AgentID},
+	}
+	if strings.TrimSpace(m.ChatID) != "" {
+		msg.ChatID = m.ChatID
+		msg.ChatType = "group"
+	}
+	msgType := strings.ToLower(strings.TrimSpace(m.MsgType))
+	switch msgType {
+	case "text":
+		msg.MsgType = im.MsgTypeText
+		msg.Text = m.Content
+	case "image":
+		msg.MsgType = im.MsgTypeImage
+		msg.Text = "[图片]"
+		msg.Media = []im.MediaAttachment{{Type: "image", URL: m.PicURL, MediaID: m.MediaID, MimeType: m.Format}}
+	case "voice":
+		msg.MsgType = im.MsgTypeVoice
+		msg.Text = "[语音]"
+		if r := strings.TrimSpace(m.Recognition); r != "" {
+			msg.Text = "[语音] " + r
+		}
+		msg.Media = []im.MediaAttachment{{Type: "voice", MediaID: m.MediaID, MimeType: m.Format}}
+	case "video":
+		msg.MsgType = im.MsgTypeVideo
+		msg.Text = "[视频]"
+		msg.Media = []im.MediaAttachment{{Type: "video", MediaID: m.MediaID, MimeType: m.Format}}
+	case "shortvideo":
+		msg.MsgType = im.MsgTypeVideo
+		msg.Text = "[短视频]"
+		msg.Media = []im.MediaAttachment{{Type: "video", MediaID: m.MediaID, MimeType: m.Format}}
+	case "file":
+		msg.MsgType = im.MsgTypeFile
+		name := strings.TrimSpace(m.FileName)
+		if name == "" {
+			name = "未命名文件"
+		}
+		msg.Text = "[文件] " + name
+		msg.Media = []im.MediaAttachment{{Type: "file", MediaID: m.MediaID, Name: name, Size: m.FileSize}}
+	case "location":
+		msg.MsgType = im.MsgTypeLocation
+		label := strings.TrimSpace(m.Label)
+		if label == "" {
+			label = "位置"
+		}
+		msg.Text = fmt.Sprintf("[位置] %s (%s,%s)", label, m.LocationX, m.LocationY)
+	case "link":
+		msg.MsgType = im.MsgTypeLink
+		msg.Text = strings.TrimSpace("[链接] " + m.Title + " " + m.URL)
+	case "event":
+		msg.MsgType = im.MsgTypeEvent
+		ev := strings.TrimSpace(m.Event)
+		if ev == "" {
+			ev = "unknown"
+		}
+		text := "[事件] " + ev
+		if key := strings.TrimSpace(m.EventKey); key != "" {
+			text += " " + key
+		}
+		msg.Text = text
+	default:
+		msg.MsgType = im.MsgTypeUnsupported
+		rawType := strings.TrimSpace(m.MsgType)
+		if rawType == "" {
+			rawType = "unknown"
+		}
+		msg.Text = "[暂不支持的消息类型：" + rawType + "]"
+	}
+	return msg
 }
 
 type encryptedEnvelope struct {
@@ -168,25 +267,11 @@ func (c *Connector) HandleCallback(ctx context.Context, cfg *im.ChannelConfig, r
 		return nil, im.Errorf(http.StatusBadRequest, "企业微信明文报文解析失败")
 	}
 	result := &im.CallbackResult{Status: http.StatusOK, ContentType: "text/plain", Body: []byte("")}
-	if !strings.EqualFold(msgXML.MsgType, "text") || strings.TrimSpace(msgXML.Content) == "" {
+	msg := decodeMessage(msgXML)
+	if strings.TrimSpace(msg.Text) == "" {
 		return result, nil
 	}
-	chatID := msgXML.FromUser
-	chatType := "single"
-	if strings.TrimSpace(msgXML.ChatID) != "" {
-		chatID = msgXML.ChatID
-		chatType = "group"
-	}
-	result.Messages = []im.Message{{
-		ID:         msgXML.MsgID,
-		SenderID:   msgXML.FromUser,
-		ChatID:     chatID,
-		ChatType:   chatType,
-		Text:       msgXML.Content,
-		Timestamp:  msgXML.CreateTime,
-		SenderName: "",
-		Raw:        map[string]any{"toUser": msgXML.ToUserName, "agentId": msgXML.AgentID},
-	}}
+	result.Messages = []im.Message{msg}
 	return result, nil
 }
 
@@ -197,14 +282,25 @@ type apiResponse struct {
 	ExpiresIn   int    `json:"expires_in"`
 }
 
+func (c *Connector) tokenCacheKey(cfg *im.ChannelConfig) string {
+	return apiBase(cfg) + "|" + cred(cfg, "corpId") + "|" + cred(cfg, "secret")
+}
+
+func (c *Connector) invalidateToken(cfg *im.ChannelConfig) {
+	c.mu.Lock()
+	delete(c.tokens, c.tokenCacheKey(cfg))
+	c.mu.Unlock()
+}
+
 func (c *Connector) accessToken(ctx context.Context, cfg *im.ChannelConfig) (string, error) {
 	corpID, secret := cred(cfg, "corpId"), cred(cfg, "secret")
-	cacheKey := apiBase(cfg) + "|" + corpID + "|" + secret
+	cacheKey := c.tokenCacheKey(cfg)
 	c.mu.Lock()
 	if c.tokens != nil {
 		if entry, ok := c.tokens[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+			token := entry.token
 			c.mu.Unlock()
-			return entry.token, nil
+			return token, nil
 		}
 	}
 	c.mu.Unlock()
@@ -254,30 +350,61 @@ func (c *Connector) Send(ctx context.Context, cfg *im.ChannelConfig, target im.O
 		}
 		return im.SendResult{}, im.Errorf(http.StatusBadRequest, "企业微信发送凭据不完整")
 	}
-	token, err := c.accessToken(ctx, cfg)
-	if err != nil {
-		return im.SendResult{}, err
-	}
-	if target.Kind == "chat" {
-		payload := map[string]any{
-			"chatid":  target.ID,
-			"msgtype": "text",
-			"text":    map[string]any{"content": msg.Text},
-		}
-		return c.postAPI(ctx, apiBase(cfg)+"/cgi-bin/appchat/send?access_token="+url.QueryEscape(token), payload)
-	}
 	agentID, err := strconv.Atoi(cred(cfg, "agentId"))
 	if err != nil {
 		return im.SendResult{}, im.Errorf(http.StatusBadRequest, "企业微信 agentId 无效")
 	}
-	payload := map[string]any{
-		"touser":  target.ID,
-		"msgtype": "text",
-		"agentid": agentID,
-		"text":    map[string]any{"content": msg.Text},
-		"safe":    0,
+	text := im.OutboundText(msg)
+	for attempt := 0; attempt < 2; attempt++ {
+		token, err := c.accessToken(ctx, cfg)
+		if err != nil {
+			return im.SendResult{}, err
+		}
+		var res im.SendResult
+		if target.Kind == "chat" {
+			payload := map[string]any{
+				"chatid":  target.ID,
+				"msgtype": "text",
+				"text":    map[string]any{"content": text},
+			}
+			res, err = c.postAPI(ctx, apiBase(cfg)+"/cgi-bin/appchat/send?access_token="+url.QueryEscape(token), payload)
+		} else {
+			payload := map[string]any{
+				"touser":  target.ID,
+				"msgtype": "text",
+				"agentid": agentID,
+				"text":    map[string]any{"content": text},
+				"safe":    0,
+			}
+			res, err = c.postAPI(ctx, apiBase(cfg)+"/cgi-bin/message/send?access_token="+url.QueryEscape(token), payload)
+		}
+		if err == nil {
+			return res, nil
+		}
+		if attempt == 0 && isTokenExpiredError(err) {
+			c.invalidateToken(cfg)
+			continue
+		}
+		return im.SendResult{}, err
 	}
-	return c.postAPI(ctx, apiBase(cfg)+"/cgi-bin/message/send?access_token="+url.QueryEscape(token), payload)
+	return im.SendResult{}, im.Errorf(http.StatusBadGateway, "企业微信发送失败：令牌刷新后仍鉴权失败")
+}
+
+type apiError struct {
+	code int
+	msg  string
+}
+
+func (e *apiError) Error() string {
+	return im.Errorf(http.StatusBadGateway, "企业微信发送失败：%d %s", e.code, e.msg).Error()
+}
+
+func isTokenExpiredError(err error) bool {
+	var ae *apiError
+	if errors.As(err, &ae) {
+		return ae.code == 40014 || ae.code == 42001 || ae.code == 40001
+	}
+	return false
 }
 
 func (c *Connector) postAPI(ctx context.Context, target string, payload any) (im.SendResult, error) {
@@ -291,11 +418,7 @@ func (c *Connector) postAPI(ctx context.Context, target string, payload any) (im
 		return im.SendResult{}, im.Errorf(http.StatusBadGateway, "企业微信发送响应无效")
 	}
 	if resp.ErrCode != 0 {
-		status := http.StatusBadGateway
-		if resp.ErrCode == 40014 || resp.ErrCode == 42001 || resp.ErrCode == 40001 {
-			status = http.StatusBadGateway
-		}
-		return im.SendResult{}, im.Errorf(status, "企业微信发送失败：%d %s", resp.ErrCode, resp.ErrMsg)
+		return im.SendResult{}, &apiError{code: resp.ErrCode, msg: resp.ErrMsg}
 	}
 	return im.SendResult{}, nil
 }
@@ -304,7 +427,23 @@ func (c *Connector) sendWebhook(ctx context.Context, webhookURL string, msg im.O
 	if webhookURL == "" {
 		return im.SendResult{}, im.Errorf(http.StatusBadRequest, "企业微信通道未配置 webhookUrl")
 	}
-	payload := map[string]any{"msgtype": "text", "text": map[string]any{"content": msg.Text}}
+	format := strings.ToLower(strings.TrimSpace(msg.Format))
+	payload := map[string]any{}
+	if format == im.FormatMarkdown || format == im.FormatCard {
+		title := strings.TrimSpace(msg.Title)
+		if title == "" {
+			title = "通知"
+		}
+		content := strings.TrimSpace(msg.Text)
+		if format == im.FormatCard && title != "" && !strings.Contains(content, title) {
+			content = "### " + title + "\n" + content
+		}
+		payload["msgtype"] = "markdown"
+		payload["markdown"] = map[string]any{"content": content}
+	} else {
+		payload["msgtype"] = "text"
+		payload["text"] = map[string]any{"content": im.OutboundText(msg)}
+	}
 	raw, _ := json.Marshal(payload)
 	body, err := c.doPost(ctx, webhookURL, raw)
 	if err != nil {
@@ -319,6 +458,9 @@ func (c *Connector) sendWebhook(ctx context.Context, webhookURL string, msg im.O
 	}
 	return im.SendResult{}, nil
 }
+
+// MaxMessageBytes enforces the WeCom text content limit (2048 bytes).
+func (c *Connector) MaxMessageBytes(_ *im.ChannelConfig) int { return 2048 }
 
 func (c *Connector) doGet(ctx context.Context, target string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)

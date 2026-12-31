@@ -43,7 +43,7 @@ func (h *TaskHandler) reconcilePersistPause(ctx context.Context, key string, bod
 	if !ok {
 		return
 	}
-	if watch["state"] != "budget_reached" {
+	if watch["state"] != "budget_reached" && watch["state"] != "quota_paused" {
 		watch["state"] = "expired"
 	}
 	plan := coordinationMap(task, "task_plan")
@@ -56,6 +56,9 @@ func (h *TaskHandler) reconcilePersistPause(ctx context.Context, key string, bod
 		used, _ := nonnegativeMetric(watch, "tokensUsed")
 		limit, _ := nonnegativeMetric(watch, "maxTokens")
 		reason = fmt.Sprintf("已上报 %d Token，达到预算 %d Token，请提高总预算", used, limit)
+	}
+	if watch["state"] == "quota_paused" {
+		reason = "团队 Token 额度已用尽，请联系管理员提高额度后恢复监测"
 	}
 	steps, done := persistSteps(task), 0
 	for _, step := range steps {

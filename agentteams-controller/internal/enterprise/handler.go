@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
 	"net/url"
 	"regexp"
 	"strings"
@@ -37,6 +39,28 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writeErr(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	message := "服务器内部错误"
+	var qe *quota.ExceededError
+	if errors.As(err, &qe) {
+		status := http.StatusTooManyRequests
+		if qe.Overage == quota.OverageBlock || qe.Overage == quota.OverageDegrade {
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, map[string]any{
+			"error":     "quota_exceeded",
+			"code":      "quota_exceeded",
+			"message":   qe.Message,
+			"dimension": qe.Dimension,
+			"limit":     qe.Limit,
+			"used":      qe.Used,
+			"window":    qe.Window,
+			"resetAt":   qe.ResetAt,
+			"action":    qe.Action,
+			"overage":   qe.Overage,
+			"level":     qe.Level,
+			"subject":   qe.Subject,
+		})
+		return
+	}
 	var e *Error
 	if errors.As(err, &e) {
 		status = e.Status

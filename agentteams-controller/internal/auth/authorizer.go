@@ -226,6 +226,15 @@ func (a *Authorizer) authorizeHuman(caller *CallerIdentity, req AuthzRequest) er
 		}
 		return deny(caller, req)
 
+	case "quota", "usage":
+		// Quota status/policy/usage reads are scoped in the handler (scoped
+		// callers read only their own teams/self; admin and manager see
+		// everything). Writes stay admin/manager only via the default deny.
+		if req.Action == ActionGet || req.Action == ActionList {
+			return nil
+		}
+		return deny(caller, req)
+
 	case "repository":
 		// Registered Git repositories are read-only for scoped callers
 		// within allowedTeams; mutations are admin/manager only.
@@ -307,6 +316,15 @@ func (a *Authorizer) authorizeTeamLeader(caller *CallerIdentity, req AuthzReques
 		// their own team's coding-run transcripts. Not rejected cross-team
 		// at the authorizer (W8 anti-probing); the handler (visibleTaskPrefixes
 		// + W4 404) hides cross-team runs as 404.
+		if req.Action == ActionGet || req.Action == ActionList {
+			return nil
+		}
+		return deny(caller, req)
+
+	case "quota", "usage":
+		// Quota status/policy/usage reads are scoped in the handler (scoped
+		// callers read only their own teams/self; admin and manager see
+		// everything). Writes stay admin/manager only via the default deny.
 		if req.Action == ActionGet || req.Action == ActionList {
 			return nil
 		}

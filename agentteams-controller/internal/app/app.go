@@ -18,6 +18,7 @@ import (
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/accessresolver"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/agentconfig"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/apiserver"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/audit"
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/backend"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/config"
@@ -34,6 +35,7 @@ import (
 	agentteamsmetrics "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/metrics"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/promptsigner"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/quota"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/remoteclient"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/server"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/service"
@@ -116,6 +118,7 @@ type App struct {
 	managerConfig *service.ManagerConfigStore
 	enterprise    *enterprise.Service
 	im            *im.Service
+	quota         *quota.Service
 }
 
 // New constructs the entire application dependency graph and wires everything
@@ -584,8 +587,26 @@ func (a *App) initAuth(ctx context.Context) error {
 			a.enterprise.Secrets = &enterprise.OSSSecretStore{OSS: a.oss}
 		}
 		logger.Info("enterprise API enabled", "mockMode", entCfg.MockMode, "mcp", entCfg.MCPEnabled, "cloud", entCfg.CloudEnabled, "autoscale", entCfg.AutoscaleEnabled)
+		if a.quota != nil {
+			a.enterprise.Quota = a.quota
+		}
 	} else {
 		logger.Info("enterprise API disabled (set AGENTTEAMS_ENTERPRISE_ENABLED=1 to enable)")
+	}
+
+	quotaCfg := quota.LoadConfig()
+	if quotaCfg.Enabled {
+		var qStore quota.Store = quota.NewMemoryStore()
+		if a.oss != nil {
+			qStore = quota.NewOSSStore(a.oss)
+		}
+		a.quota = quota.NewService(quotaCfg, qStore, audit.NewClient(a.oss))
+		if a.enterprise != nil {
+			a.enterprise.Quota = a.quota
+		}
+		logger.Info("quota enforcement enabled", "org", quotaCfg.Org, "reservationTTL", quotaCfg.ReservationTTL.String())
+	} else {
+		logger.Info("quota enforcement disabled (set AGENTTEAMS_QUOTA_ENABLED=1 to enable)")
 	}
 
 	imCfg := im.LoadConfig()
@@ -596,15 +617,31 @@ func (a *App) initAuth(ctx context.Context) error {
 			imStore = &im.OSSStore{OSS: a.oss}
 			imSecrets = &im.OSSSecretStore{OSS: a.oss}
 		}
+		if key, err := im.SecretKeyFromEnv(); err != nil {
+			return fmt.Errorf("load IM secret key: %w", err)
+		} else if key != nil {
+			encrypted, err := im.NewEncryptingSecretStore(imSecrets, key)
+			if err != nil {
+				return fmt.Errorf("configure IM credential encryption: %w", err)
+			}
+			imSecrets = encrypted
+		}
 		seeds, err := imCfg.LoadSeeds()
 		if err != nil {
 			return fmt.Errorf("load IM configuration: %w", err)
 		}
 		a.im = im.NewService(imCfg, imStore, imSecrets)
+		if a.oss != nil {
+			a.im.SetSharedGuard(&im.OSSGuard{OSS: a.oss})
+		}
+		if a.quota != nil {
+			a.im.SetQuota(a.quota)
+		}
 		if err := a.im.SeedChannels(ctx, seeds); err != nil {
 			return fmt.Errorf("seed IM channels: %w", err)
 		}
-		logger.Info("IM channels enabled", "configuredChannels", len(seeds), "mock", imCfg.MockMode)
+		a.im.StartConfigReloadWatcher(ctx, imCfg.ReloadInterval)
+		logger.Info("IM channels enabled", "configuredChannels", len(seeds), "mock", imCfg.MockMode, "reloadInterval", imCfg.ReloadInterval)
 	} else {
 		logger.Info("IM channels disabled (set AGENTTEAMS_IM_ENABLED=1 to enable)")
 	}
@@ -977,6 +1014,7 @@ func (a *App) initHTTPServer(_ context.Context) error {
 		Provisioner:           a.provisioner,
 		Enterprise:            a.enterprise,
 		IM:                    a.im,
+		Quota:                 a.quota,
 
 		AdminPasswordRotation: a.adminPasswordRotation(),
 

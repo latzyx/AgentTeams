@@ -67,6 +67,22 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- end }}
+            {{- with .Values.controller.quota }}
+            - name: AGENTTEAMS_QUOTA_ENABLED
+              value: {{ .enabled | default false | quote }}
+            {{- if .org }}
+            - name: AGENTTEAMS_QUOTA_ORG
+              value: {{ .org | quote }}
+            {{- end }}
+            {{- if .reservationTTLHours }}
+            - name: AGENTTEAMS_QUOTA_RESERVATION_TTL_HOURS
+              value: {{ .reservationTTLHours | quote }}
+            {{- end }}
+            {{- if .policyCacheMs }}
+            - name: AGENTTEAMS_QUOTA_POLICY_CACHE_MS
+              value: {{ .policyCacheMs | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.controller.enterprise }}
             - name: AGENTTEAMS_ENTERPRISE_ENABLED
               value: {{ .enabled | default false | quote }}
