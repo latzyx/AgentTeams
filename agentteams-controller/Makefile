@@ -6,13 +6,16 @@
 # GET /api/v1/version; override with make build-controller CONTROLLER_VERSION=vX.Y.Z
 CONTROLLER_VERSION ?= dev
 
-build: build-controller build-cli
+build: build-controller build-cli build-git
 
 build-controller:
 	CGO_ENABLED=1 go build -ldflags "-X main.version=$(CONTROLLER_VERSION)" -o bin/agentteams-controller ./cmd/controller/
 
 build-cli:
 	CGO_ENABLED=0 go build -o bin/agt ./cmd/agt/
+
+build-git:
+	CGO_ENABLED=0 go build -o bin/agentteams-git ./cmd/agentteams-git/
 
 clean:
 	rm -rf bin/

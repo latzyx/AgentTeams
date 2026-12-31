@@ -226,6 +226,13 @@ func (a *Authorizer) authorizeHuman(caller *CallerIdentity, req AuthzRequest) er
 		}
 		return deny(caller, req)
 
+	case "repository":
+		// Registered Git repositories are read-only for scoped callers
+		// within allowedTeams; mutations are admin/manager only.
+		if req.Action == ActionGet || req.Action == ActionList {
+			return nil
+		}
+		return deny(caller, req)
 	default:
 		return deny(caller, req)
 	}
@@ -305,6 +312,13 @@ func (a *Authorizer) authorizeTeamLeader(caller *CallerIdentity, req AuthzReques
 		}
 		return deny(caller, req)
 
+	case "repository":
+		// Registered Git repositories are read-only for scoped callers
+		// within allowedTeams; mutations are admin/manager only.
+		if req.Action == ActionGet || req.Action == ActionList {
+			return nil
+		}
+		return deny(caller, req)
 	default:
 		return deny(caller, req)
 	}

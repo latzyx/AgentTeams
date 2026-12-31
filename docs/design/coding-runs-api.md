@@ -338,3 +338,7 @@ curl -s "http://127.0.0.1:8090/api/v1/coding-runs/../etc/runs/run-20261012-12000
     and a non-UTC container (`TZ=Asia/Shanghai`) still records `started_at` in
     UTC.
   Wired into `.github/workflows/helm-lint.yml`.
+
+## Optional Git context (local git P0)
+
+`run-coding-cli.sh` accepts optional `--git-branch <name>`, `--git-commit-before <sha>` and `--git-commit-after <sha>` flags. They are written to `runs.jsonl` as optional `branch`, `commit_before`, `commit_after` fields; the list and `?format=json` meta responses surface the same keys when present (omitted otherwise, so older records remain compatible). See `docs/design/local-git-development.md`.

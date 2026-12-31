@@ -22,6 +22,9 @@ type branchRecord struct {
 
 // ReportTaskBranch derives the destination and identity from the active
 // execution. Preserve other repositories and publisher-owned fields verbatim.
+// v1 documents remain supported; v2 documents (authoritative GitBroker
+// records) receive the report only as a display observation and authoritative
+// fields are never overwritten.
 func (h *TaskHandler) ReportTaskBranch(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !isSafeTaskID(id) {
@@ -71,9 +74,9 @@ func (h *TaskHandler) ReportTaskBranch(w http.ResponseWriter, r *http.Request) {
 	rec.Status = "local"
 	parent, e := h.oss.GetObject(ctx, path.Join(path.Dir(path.Dir(key)), main, "meta.json"))
 	var plan struct {
-		ID     string            `json:"task_id"`
-		Kind   string            `json:"task_kind"`
-		Status string            `json:"status"`
+		ID     string          `json:"task_id"`
+		Kind   string          `json:"task_kind"`
+		Status string          `json:"status"`
 		Tasks  []taskIndexNode `json:"tasks"`
 	}
 	if e != nil || json.Unmarshal(parent, &plan) != nil || plan.ID != main || plan.Kind != "main" || (plan.Status != "in_progress" && plan.Status != "assigned") {
@@ -93,50 +96,26 @@ func (h *TaskHandler) ReportTaskBranch(w http.ResponseWriter, r *http.Request) {
 	dst := path.Join("teams", team, "shared/development", main+".json")
 	old, err := h.oss.GetObject(ctx, dst)
 	create := errors.Is(err, os.ErrNotExist)
-	var doc struct {
-		Version int               `json:"version"`
-		Task    string            `json:"taskId"`
-		Repos   []json.RawMessage `json:"repositories"`
-	}
-	doc.Version, doc.Task = 1, main
-	if !create {
+	var next []byte
+	if create {
+		doc := struct {
+			Version int               `json:"version"`
+			Task    string            `json:"taskId"`
+			Repos   []json.RawMessage `json:"repositories"`
+		}{Version: 1, Task: main, Repos: nil}
+		entry, _ := json.Marshal(rec)
+		doc.Repos = []json.RawMessage{entry}
+		next, _ = json.Marshal(doc)
+	} else {
 		if err != nil {
 			writeError(w, 503, "branch store unavailable")
 			return
 		}
-		dec := json.NewDecoder(bytes.NewReader(old))
-		dec.DisallowUnknownFields()
-		doc.Version, doc.Task = 0, ""
-		if dec.Decode(&doc) != nil || dec.Decode(new(any)) != io.EOF || doc.Version != 1 || doc.Task != main || doc.Repos == nil {
-			writeError(w, 409, "unexpected branch document")
+		next, ok = mergeBranchObservation(w, old, main, rec)
+		if !ok {
 			return
 		}
 	}
-	slot := -1
-	for i, item := range doc.Repos {
-		var prior branchRecord
-		if json.Unmarshal(item, &prior) != nil {
-			writeError(w, 409, "invalid prior record")
-			return
-		}
-		if prior.Execution != id || prior.Repo != rec.Repo {
-			continue
-		}
-		strict := json.NewDecoder(bytes.NewReader(item))
-		strict.DisallowUnknownFields()
-		if slot >= 0 || strict.Decode(&prior) != nil || prior.Worker != rec.Worker || prior.Directory != rec.Directory || prior.Base != rec.Base || prior.BaseSHA != rec.BaseSHA || prior.Branch != rec.Branch || prior.Status != "local" {
-			writeError(w, 409, "branch identity or publication changed")
-			return
-		}
-		slot = i
-	}
-	entry, _ := json.Marshal(rec)
-	if slot < 0 {
-		doc.Repos = append(doc.Repos, entry)
-	} else {
-		doc.Repos[slot] = entry
-	}
-	next, _ := json.Marshal(doc)
 	if len(next) > taskbranch.MaxBytes {
 		writeError(w, 413, "report without inline diffs")
 		return
@@ -159,4 +138,104 @@ func (h *TaskHandler) ReportTaskBranch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteJSON(w, 200, map[string]any{"taskId": main, "executionId": id, "worker": rec.Worker, "repo": rec.Repo, "branch": rec.Branch, "head": rec.Head, "dirty": rec.Dirty, "files": len(rec.Files)})
+}
+
+// mergeBranchObservation validates and merges a legacy report into an existing
+// document. v1 documents keep their exact shape; v2 documents record the
+// report under "observations" while preserving authoritative repositories.
+func mergeBranchObservation(w http.ResponseWriter, old []byte, main string, rec branchRecord) ([]byte, bool) {
+	var version struct {
+		Version int `json:"version"`
+	}
+	if json.Unmarshal(old, &version) != nil {
+		writeError(w, 409, "unexpected branch document")
+		return nil, false
+	}
+	if version.Version == 2 {
+		var doc struct {
+			Version      int               `json:"version"`
+			Task         string            `json:"taskId"`
+			Repos        []json.RawMessage `json:"repositories"`
+			Observations []json.RawMessage `json:"observations"`
+		}
+		if json.Unmarshal(old, &doc) != nil || doc.Version != 2 || doc.Task != main || doc.Repos == nil {
+			writeError(w, 409, "unexpected branch document")
+			return nil, false
+		}
+		slot := -1
+		for i, item := range doc.Observations {
+			var prior branchRecord
+			if json.Unmarshal(item, &prior) != nil {
+				writeError(w, 409, "invalid prior record")
+				return nil, false
+			}
+			if prior.Execution != rec.Execution || prior.Repo != rec.Repo {
+				continue
+			}
+			strict := json.NewDecoder(bytes.NewReader(item))
+			strict.DisallowUnknownFields()
+			if slot >= 0 || strict.Decode(&prior) != nil || prior.Worker != rec.Worker || prior.Directory != rec.Directory || prior.Base != rec.Base || prior.BaseSHA != rec.BaseSHA || prior.Branch != rec.Branch || prior.Status != "local" {
+				writeError(w, 409, "branch identity or publication changed")
+				return nil, false
+			}
+			slot = i
+		}
+		entry, _ := json.Marshal(rec)
+		if slot < 0 {
+			doc.Observations = append(doc.Observations, entry)
+		} else {
+			doc.Observations[slot] = entry
+		}
+		next, err := json.Marshal(doc)
+		if err != nil {
+			writeError(w, 409, "branch update failed")
+			return nil, false
+		}
+		return next, true
+	}
+	if version.Version != 1 {
+		writeError(w, 409, "unexpected branch document")
+		return nil, false
+	}
+	var doc struct {
+		Version int               `json:"version"`
+		Task    string            `json:"taskId"`
+		Repos   []json.RawMessage `json:"repositories"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(old))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&doc) != nil || dec.Decode(new(any)) != io.EOF || doc.Version != 1 || doc.Task != main || doc.Repos == nil {
+		writeError(w, 409, "unexpected branch document")
+		return nil, false
+	}
+	slot := -1
+	for i, item := range doc.Repos {
+		var prior branchRecord
+		if json.Unmarshal(item, &prior) != nil {
+			writeError(w, 409, "invalid prior record")
+			return nil, false
+		}
+		if prior.Execution != rec.Execution || prior.Repo != rec.Repo {
+			continue
+		}
+		strict := json.NewDecoder(bytes.NewReader(item))
+		strict.DisallowUnknownFields()
+		if slot >= 0 || strict.Decode(&prior) != nil || prior.Worker != rec.Worker || prior.Directory != rec.Directory || prior.Base != rec.Base || prior.BaseSHA != rec.BaseSHA || prior.Branch != rec.Branch || prior.Status != "local" {
+			writeError(w, 409, "branch identity or publication changed")
+			return nil, false
+		}
+		slot = i
+	}
+	entry, _ := json.Marshal(rec)
+	if slot < 0 {
+		doc.Repos = append(doc.Repos, entry)
+	} else {
+		doc.Repos[slot] = entry
+	}
+	next, err := json.Marshal(doc)
+	if err != nil {
+		writeError(w, 409, "branch update failed")
+		return nil, false
+	}
+	return next, true
 }

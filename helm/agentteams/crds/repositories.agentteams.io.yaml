@@ -1,0 +1,75 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: repositories.agentteams.io
+spec:
+  group: agentteams.io
+  versions:
+    - name: v1beta1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [source]
+              properties:
+                source:
+                  type: object
+                  required: [kind]
+                  properties:
+                    kind: {type: string, enum: [remote, local-path, local-import, internal-bare]}
+                    url: {type: string, maxLength: 2048}
+                    path: {type: string, maxLength: 2048}
+                defaultBranch: {type: string, maxLength: 255}
+                authRef:
+                  type: object
+                  required: [kind, name]
+                  properties:
+                    kind: {type: string, enum: [credential, secret]}
+                    name: {type: string, maxLength: 253}
+                allowedTeams:
+                  type: array
+                  maxItems: 100
+                  items: {type: string, maxLength: 128}
+                protectedBranches:
+                  type: array
+                  maxItems: 100
+                  items: {type: string, maxLength: 255}
+                worktreeMode: {type: boolean}
+                sync:
+                  type: object
+                  properties:
+                    mirror: {type: boolean}
+                    lfs: {type: boolean}
+                limits:
+                  type: object
+                  properties:
+                    maxMirrorBytes: {type: integer, format: int64, minimum: 0}
+                    maxRepoBytes: {type: integer, format: int64, minimum: 0}
+                    maxDiffBytes: {type: integer, format: int64, minimum: 0}
+            status:
+              type: object
+              properties:
+                reachable: {type: boolean}
+                defaultBranchHead: {type: string}
+                lastFetchAt: {type: string}
+                message: {type: string}
+      additionalPrinterColumns:
+        - name: Source
+          type: string
+          jsonPath: .spec.source.kind
+        - name: Reachable
+          type: boolean
+          jsonPath: .status.reachable
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+  scope: Namespaced
+  names:
+    plural: repositories
+    singular: repository
+    kind: Repository
+    shortNames: [repo]

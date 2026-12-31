@@ -143,6 +143,11 @@ type codingRun struct {
 	StartedAt string `json:"started_at,omitempty"`
 	EndedAt   string `json:"ended_at,omitempty"`
 	LogBytes  *int64 `json:"log_bytes,omitempty"`
+	// Optional GitBroker context (P0 local git): branch and commit SHAs
+	// around the coding run when the caller supplied them.
+	Branch       string `json:"branch,omitempty"`
+	CommitBefore string `json:"commit_before,omitempty"`
+	CommitAfter  string `json:"commit_after,omitempty"`
 }
 
 // codingRunRecord is one line of the append-only runs.jsonl that
@@ -165,6 +170,9 @@ type codingRunRecord struct {
 	PromptFile    string `json:"prompt_file"`
 	PromptSHA256  string `json:"prompt_sha256"`
 	PromptSummary string `json:"prompt_summary"`
+	Branch        string `json:"branch"`
+	CommitBefore  string `json:"commit_before"`
+	CommitAfter   string `json:"commit_after"`
 }
 
 // parseRunsIndex parses an append-only runs.jsonl into a run-name → record
@@ -251,6 +259,9 @@ func (h *CodingRunsHandler) ListCodingRuns(w http.ResponseWriter, r *http.Reques
 					entry.StartedAt = rec.StartedAt
 					entry.EndedAt = rec.EndedAt
 					entry.LogBytes = rec.LogBytes
+					entry.Branch = rec.Branch
+					entry.CommitBefore = rec.CommitBefore
+					entry.CommitAfter = rec.CommitAfter
 				}
 				runs = append(runs, entry)
 				if len(runs) >= codingRunsListCap {
@@ -294,6 +305,9 @@ type codingRunMeta struct {
 	LogBytes     *int64 `json:"log_bytes,omitempty"`
 	PromptFile   string `json:"prompt_file,omitempty"`
 	PromptSHA256 string `json:"prompt_sha256,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	CommitBefore string `json:"commit_before,omitempty"`
+	CommitAfter  string `json:"commit_after,omitempty"`
 }
 
 type codingRunInput struct {
@@ -392,6 +406,9 @@ func (h *CodingRunsHandler) writeRunDetailJSON(w http.ResponseWriter, r *http.Re
 			LogBytes:     rec.LogBytes,
 			PromptFile:   rec.PromptFile,
 			PromptSHA256: rec.PromptSHA256,
+			Branch:       rec.Branch,
+			CommitBefore: rec.CommitBefore,
+			CommitAfter:  rec.CommitAfter,
 		}
 		input.PromptSummary = rec.PromptSummary
 		input.PromptSHA256 = rec.PromptSHA256

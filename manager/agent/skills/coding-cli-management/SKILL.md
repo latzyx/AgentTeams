@@ -11,6 +11,20 @@ description: "Execute AI coding CLI tools (Claude Code / Gemini CLI / qodercli /
 
 This skill enables the delegating agent (Manager, team Leader, or an authorized Worker) to execute AI coding CLI tools (claude/gemini/qodercli/qwen/opencode) on behalf of Workers. Workers generate precise prompts; the delegating agent runs the CLI in the Worker's workspace and returns the result.
 
+## Local Git worktree mode (P0)
+
+When the task's repository is registered with the control-plane GitBroker (`Repository` resource: `remote`, `local-path` or `local-import` source), run the coding CLI inside the isolated worktree returned by the control plane instead of cloning into the shared workspace:
+
+```bash
+agentteams-git prepare {task-id} --repo {repo}      # or: agt git prepare ...
+# response: branch, baseSha, headSha, worktree, state
+```
+
+- Set `--workspace` of `run-coding-cli.sh` to the returned `worktree` path; keep shared task storage/artifacts and logs under `/root/agentteams-fs/shared/tasks/{task-id}/` as usual.
+- Pass `--git-branch <branch> --git-commit-before <headSha>` to `run-coding-cli.sh`; these optional fields are recorded in `runs.jsonl` and shown by the coding-runs API (`branch`, `commit_before`, `commit_after`).
+- Never mirror `.git` into the shared workspace or MinIO. Commit through `agentteams-git commit {task-id} --repo {repo} --message "..."` (fixed author, hooks disabled, path validation) and report commit SHAs/diffs; merge/publish/PR are control-plane approval operations (P1).
+- `agentteams-git status` / `diff` expose the authoritative record and bounded unified diff for review.
+
 Operational guidance distilled from field operation, in two parts, both detailed in [`references/delegation-guidance.md`](references/delegation-guidance.md) — Part A (first increment, currently supported): task-spec discipline, auth and execution boundary, preflight checks (including runner placement), and a pitfalls list; Part B (later capabilities, not yet implemented, evaluated separately): supervision and steering (including the delivery and wake contract), approval expectations, and a pitfalls list.
 
 ## Config File

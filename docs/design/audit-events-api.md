@@ -131,3 +131,7 @@ returned it.
   workbench wants real-time.
 - `secret_reveal` (reserved in #1220 §8) will appear as its own kind once
   wired on the write side; no reader change needed.
+
+## Local Git events (P0)
+
+The GitBroker emits `git_repo_register`, `git_repo_update`, `git_repo_delete`, `git_repo_denied`, `git_prepare`, `git_commit`, `git_protected_branch_denied` and `git_path_denied`. `KindOf` passes these names through unchanged; details carry only controlled summaries (repo/task/execution/branch/sha) and never credentials or diff content. See `docs/design/local-git-development.md`.

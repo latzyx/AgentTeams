@@ -28,19 +28,26 @@ Check `spec.md` for the task. If it contains `## Coding CLI Mode`, use this skil
 
 ### 1. Prepare the Workspace
 
-Set up the workspace directory under the shared filesystem:
+**Local Git worktree mode (P0).** When the task repository is registered with the control-plane GitBroker (a `Repository` resource with a `remote`, `local-path` or `local-import` source), do **not** clone into the shared workspace and never place `.git` under `/root/agentteams-fs/shared/tasks/`. Ask the control plane for this execution's isolated worktree and work only inside the returned `worktree` path:
+
+```bash
+agentteams-git prepare {task-id} --repo {repo} [--base-ref <branch>]
+```
+
+The response returns `branch`, `baseSha`, `headSha`, `worktree` and `state`; repeated prepare is idempotent. When invoking the coding CLI wrapper, pass `--git-branch <branch> --git-commit-before <headSha>` so `runs.jsonl` and the coding-runs API record Git context (optional fields). Commit through the broker (`agentteams-git commit {task-id} --repo {repo} --message "..."`, see `git-delegation` skill) — never copy `.git` metadata to shared/MinIO storage and never push directly.
+
+For non-Git tasks (or legacy flows without a registered Repository), set up the shared workspace directory as before:
 
 ```bash
 workspace="/root/agentteams-fs/shared/tasks/{task-id}/workspace"
 mkdir -p "$workspace"
 
-# Clone a repo (example)
+# Clone a repo (example; not for GitBroker-registered repositories)
 git clone <repo-url> "$workspace"
 
 # Or copy existing code
 cp -r /path/to/source "$workspace/"
 ```
-
 **Constraint**: The workspace path **must** be under `/root/agentteams-fs/`. The delegating agent accesses the same path via MinIO mirror.
 
 ### 2. Push Workspace to MinIO

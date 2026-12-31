@@ -49,6 +49,7 @@ Environment variables:
 	rootCmd.AddCommand(versionCmd())
 	rootCmd.AddCommand(llmPreflightCmd())
 	rootCmd.AddCommand(gatewayCmd())
+	rootCmd.AddCommand(gitCmd())
 	switch os.Getenv("AGENTTEAMS_AGENT_ROLE") {
 	case "team_leader", "team-leader", "leader", "human":
 		rootCmd.AddCommand(skillCmd())

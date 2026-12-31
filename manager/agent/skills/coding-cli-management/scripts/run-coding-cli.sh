@@ -4,6 +4,7 @@
 #        [--model <name>] [--allowed-tools <csv>] [--allowed-mcp <csv>] [--safe-mode] [--bare] [--json-file <path>]
 #        [--approval-mode <tier>] [--max-wall-time <val>]
 #        [--task-dir <dir>] [--processor <name>] [--run-id <id>] [--worker <name>]
+#        [--git-branch <name>] [--git-commit-before <sha>] [--git-commit-after <sha>]
 # (governance flags apply to the qwen runner; other runners warn and ignore them)
 
 set -e
@@ -55,6 +56,10 @@ g_run_id=""
 # knows it from the coding-request). Recorded in runs.jsonl only; the run's
 # own container identity is the AGENTTEAMS_WORKER_NAME env var (runner).
 g_worker=""
+# Optional GitBroker context recorded into runs.jsonl (best-effort metadata).
+g_git_branch=""
+g_git_commit_before=""
+g_git_commit_after=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -74,6 +79,9 @@ while [[ $# -gt 0 ]]; do
         --processor)   g_processor="$2";   shift 2 ;;
         --run-id)      g_run_id="$2";      shift 2 ;;
         --worker)      g_worker="$2";      shift 2 ;;
+        --git-branch)  g_git_branch="$2";  shift 2 ;;
+        --git-commit-before) g_git_commit_before="$2"; shift 2 ;;
+        --git-commit-after)  g_git_commit_after="$2";  shift 2 ;;
         *) echo "Unknown argument: $1" >&2; exit 1 ;;
     esac
 done
@@ -214,6 +222,9 @@ append_run_record() {
     RUN_REC_PROMPT_FILE="$prompt_file" RUN_REC_PROMPT_SHA256="$prompt_sha" \
     RUN_REC_PROMPT_SUMMARY="$prompt_summary" \
     RUN_REC_JSON_FILE="$g_json_file" \
+    RUN_REC_GIT_BRANCH="$g_git_branch" \
+    RUN_REC_GIT_COMMIT_BEFORE="$g_git_commit_before" \
+    RUN_REC_GIT_COMMIT_AFTER="$g_git_commit_after" \
     python3 -c '
 import json, os
 e = os.environ
@@ -239,6 +250,10 @@ for k in ("PROMPT_FILE", "PROMPT_SHA256", "PROMPT_SUMMARY"):
 v = opt("JSON_FILE")
 if v is not None:
     rec["json_file"] = v
+for key, envk in (("branch", "GIT_BRANCH"), ("commit_before", "GIT_COMMIT_BEFORE"), ("commit_after", "GIT_COMMIT_AFTER")):
+    v = opt(envk)
+    if v is not None:
+        rec[key] = v
 print(json.dumps(rec, ensure_ascii=False))
 ' >> "$runs_jsonl" 2>/dev/null || true
     return 0

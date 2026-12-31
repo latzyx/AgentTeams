@@ -30,6 +30,8 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&LoopList{},
 		&ModelAccessTable{},
 		&ModelAccessTableList{},
+		&Repository{},
+		&RepositoryList{},
 	)
 	metav1.AddToGroupVersion(scheme, SchemeGroupVersion)
 	return nil
