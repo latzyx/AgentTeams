@@ -106,6 +106,7 @@ Production deployments should also use HTTPS, network policies, least-privilege 
 | Review every local installation option | [Local Deployment Guide](usage/deployment/local.md) |
 | Deploy a shared instance on Kubernetes | [Kubernetes Deployment Guide](usage/deployment/kubernetes.md) |
 | Understand components and communication | [Architecture](design/architecture.md) |
+| Enterprise SSO, organization sync and endpoint releases | [Enterprise Edition API](design/enterprise.md) |
 | Configure and operate the Manager | [Manager Guide](usage/manager-guide.md) |
 | Create, deploy, and maintain Workers | [Worker Guide](usage/worker-guide.md) |
 | Install Skills on an existing Worker | [Worker Guide: Installing Skills](usage/worker-guide.md#installing-skills-on-a-worker) |

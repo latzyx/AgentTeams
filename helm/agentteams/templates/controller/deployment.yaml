@@ -38,6 +38,10 @@ spec:
           envFrom:
             - secretRef:
                 name: {{ include "agentteams.secretName" . }}
+            {{- with .Values.controller.enterprise.wecom.existingSecret }}
+            - secretRef:
+                name: {{ . | quote }}
+            {{- end }}
           env:
             - name: AGENTTEAMS_KUBE_MODE
               value: "incluster"
@@ -61,6 +65,71 @@ spec:
             {{- with include "agentteams.dashboard.url" . }}
             - name: AGENTTEAMS_DASHBOARD_URL
               value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.controller.enterprise }}
+            - name: AGENTTEAMS_ENTERPRISE_ENABLED
+              value: {{ .enabled | default false | quote }}
+            - name: AGENTTEAMS_ENTERPRISE_MOCK
+              value: {{ .mock | default false | quote }}
+            - name: AGENTTEAMS_ENTERPRISE_MCP_ENABLED
+              value: {{ .mcpEnabled | default false | quote }}
+            - name: AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED
+              value: {{ .cloudEnabled | default false | quote }}
+            - name: AGENTTEAMS_ENTERPRISE_AUTOSCALE_ENABLED
+              value: {{ .autoscaleEnabled | default false | quote }}
+            {{- if .dashboardURL }}
+            - name: AGENTTEAMS_ENTERPRISE_DASHBOARD_URL
+              value: {{ .dashboardURL | quote }}
+            {{- else }}
+            {{- with include "agentteams.dashboard.url" $ }}
+            - name: AGENTTEAMS_ENTERPRISE_DASHBOARD_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .targets }}
+            - name: AGENTTEAMS_ENTERPRISE_TARGETS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .wecom }}
+            - name: AGENTTEAMS_WECOM_MOCK
+              value: {{ .mock | default false | quote }}
+            {{- if .enabled }}
+            - name: AGENTTEAMS_WECOM_ENABLED
+              value: {{ .enabled | quote }}
+            {{- end }}
+            {{- with .corpId }}
+            - name: AGENTTEAMS_WECOM_CORP_ID
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .agentId }}
+            - name: AGENTTEAMS_WECOM_AGENT_ID
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .secret }}
+            - name: AGENTTEAMS_WECOM_SECRET
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .apiBase }}
+            - name: AGENTTEAMS_WECOM_API_BASE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .oauthBase }}
+            - name: AGENTTEAMS_WECOM_OAUTH_BASE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .rootDepartment }}
+            - name: AGENTTEAMS_WECOM_ROOT_DEPARTMENT
+              value: {{ .rootDepartment | quote }}
+            {{- end }}
+            {{- with .redirectURL }}
+            - name: AGENTTEAMS_WECOM_REDIRECT_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .syncIntervalSeconds }}
+            - name: AGENTTEAMS_WECOM_SYNC_INTERVAL_SECONDS
+              value: {{ .syncIntervalSeconds | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- /*

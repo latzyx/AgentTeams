@@ -40,7 +40,7 @@ func errorf(status int, format string, args ...any) error {
 }
 
 // RoleEndpointKey marks a caller authenticated by an Endpoint invocation key.
-const RoleEndpointKey = "endpoint-key"
+const RoleEndpointKey = authpkg.RoleEndpointKey
 
 const (
 	sessionTTL         = 12 * time.Hour
@@ -138,6 +138,7 @@ type Service struct {
 
 	mu            sync.Mutex // guards in-memory sessions, tickets and login states
 	stateMu       sync.Mutex // serializes state load/modify/save operations
+	syncMu        sync.Mutex // serializes organization syncs (lock-free for request paths)
 	semMu         sync.Mutex // guards per-endpoint concurrency gates
 	semMap        map[string]chan struct{}
 	stateCacheMu  sync.RWMutex

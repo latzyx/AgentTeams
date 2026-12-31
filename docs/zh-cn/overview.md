@@ -106,6 +106,7 @@ AgentTeams 使用 `Worker`、`Manager`、`Team` 和 `Human` 四类声明式资�
 | 了解本地安装的全部选项 | [本地部署指南](usage/deployment/local.md) |
 | 在 Kubernetes 中部署共享实例 | [Kubernetes 部署指南](usage/deployment/kubernetes.md) |
 | 理解组件与通信关系 | [架构说明](design/architecture.md) |
+| 企业微信 SSO、组织同步与 Endpoint 发布 | [企业版 API](design/enterprise.md) |
 | 配置和使用 Manager | [Manager 指南](usage/manager-guide.md) |
 | 创建、部署和维护 Worker | [Worker 指南](usage/worker-guide.md) |
 | 为已有 Worker 安装 Skill | [Worker 指南：安装 Skill](usage/worker-guide.md#为-worker-安装-skill) |

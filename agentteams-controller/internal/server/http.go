@@ -736,7 +736,11 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 		// Endpoint invocation keys (atk_) to the owning endpoint's
 		// chat-completions route.
 		enterpriseRoute := func(allowEndpointKey bool, next http.Handler) http.Handler {
-			return mw.Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authn := mw.Authenticate
+			if allowEndpointKey {
+				authn = mw.AuthenticateEndpointKey
+			}
+			return authn(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				caller := authpkg.CallerFromContext(r.Context())
 				if caller != nil && caller.Role == enterprise.RoleEndpointKey {
 					if !allowEndpointKey {

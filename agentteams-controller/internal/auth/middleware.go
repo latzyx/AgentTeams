@@ -51,6 +51,18 @@ func NewMiddleware(auth Authenticator, enricher IdentityEnricher, authz *Authori
 // Authenticate returns middleware that authenticates the caller and places
 // the CallerIdentity in the request context. No authorization is performed.
 func (m *Middleware) Authenticate(next http.Handler) http.Handler {
+	return m.authenticate(next, false)
+}
+
+// AuthenticateEndpointKey is like Authenticate but additionally accepts
+// Endpoint invocation keys (RoleEndpointKey). Only the enterprise
+// chat-completions route (which verifies the key belongs to the path's
+// endpoint) should use it.
+func (m *Middleware) AuthenticateEndpointKey(next http.Handler) http.Handler {
+	return m.authenticate(next, true)
+}
+
+func (m *Middleware) authenticate(next http.Handler, allowEndpointKey bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if m.authenticator == nil {
 			next.ServeHTTP(w, r)
@@ -62,11 +74,16 @@ func (m *Middleware) Authenticate(next http.Handler) http.Handler {
 			httputil.WriteError(w, http.StatusUnauthorized, "invalid or missing bearer token")
 			return
 		}
+		if !allowEndpointKey && identity.Role == RoleEndpointKey {
+			httputil.WriteError(w, http.StatusForbidden, "Endpoint 调用密钥仅可用于 chat completions 路由")
+			return
+		}
 
 		ctx := context.WithValue(r.Context(), callerKey, identity)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
+
 
 // ResourceNameFunc extracts the target resource name from an HTTP request.
 type ResourceNameFunc func(r *http.Request) string
@@ -89,6 +106,10 @@ func (m *Middleware) RequireAuthz(action Action, kind string, nameFn ResourceNam
 			identity, ok := m.authenticateAndEnrich(r)
 			if !ok {
 				httputil.WriteError(w, http.StatusUnauthorized, "invalid or missing bearer token")
+				return
+			}
+			if identity.Role == RoleEndpointKey {
+				httputil.WriteError(w, http.StatusForbidden, "Endpoint 调用密钥仅可用于 chat completions 路由")
 				return
 			}
 

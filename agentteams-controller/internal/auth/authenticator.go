@@ -27,6 +27,11 @@ const (
 	// distinction is carried by AccessibleWorkers (non-empty for L3), not
 	// by a separate role value.
 	RoleHuman = "human"
+	// RoleEndpointKey marks a caller authenticated by an enterprise Endpoint
+	// invocation key (atk_). It is accepted only by the middleware variant
+	// used for the owning endpoint's chat-completions route; the default
+	// Authenticate middleware rejects it with 403 on every other route.
+	RoleEndpointKey = "endpoint-key"
 )
 
 // DefaultAudience is the SA token audience used by TokenReview when a caller

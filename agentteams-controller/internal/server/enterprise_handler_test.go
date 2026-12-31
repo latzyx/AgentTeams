@@ -248,6 +248,9 @@ func TestEndpointKeyRestrictedToOwningChatRoute(t *testing.T) {
 		{http.MethodGet, "/api/v1/enterprise/sessions", ""},
 		{http.MethodGet, "/api/v1/enterprise/resources", ""},
 		{http.MethodPost, "/api/v1/enterprise/endpoints/beta/v1/chat/completions", `{"messages":[]}`},
+		{http.MethodGet, "/api/v1/me", ""},
+		{http.MethodGet, "/api/v1/version", ""},
+		{http.MethodGet, "/api/v1/files/policy", ""},
 	} {
 		rec := do(tc.method, tc.path, keyA, tc.body)
 		if rec.Code != http.StatusForbidden {

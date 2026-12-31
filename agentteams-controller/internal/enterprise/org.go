@@ -55,8 +55,12 @@ func (s *Service) Preview(ctx context.Context, rules *[]Rule) (*Plan, error) {
 
 // Sync validates the preview revision and applies the plan to Human CRs.
 // Directory reads and K8s CR writes happen outside stateMu; only the short
-// state-document load/merge/save sections hold stateMu.
+// state-document load/merge/save sections hold stateMu. Concurrent sync
+// requests are serialized by syncMu so two plans cannot apply CR writes and
+// final state saves interleaved.
 func (s *Service) Sync(ctx context.Context, revision string, rules *[]Rule, confirmOffboarding bool) (*Plan, error) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 	snapshot, err := s.cachedState(ctx)
 	if err != nil {
 		return nil, err
@@ -126,6 +130,9 @@ func (s *Service) Sync(ctx context.Context, revision string, rules *[]Rule, conf
 	state, err = s.store.Load(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if state.Revision != snapshot.Revision {
+		return nil, errorf(http.StatusConflict, "组织架构已变化，请重新预览")
 	}
 	state.Departments = plan.Departments
 	state.Members = members

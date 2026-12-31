@@ -251,3 +251,46 @@ func TestCallerFromContext_Empty(t *testing.T) {
 		t.Error("expected nil for empty context")
 	}
 }
+
+func TestAuthenticate_EndpointKeyOnlyAcceptedByChatRouteMiddleware(t *testing.T) {
+	mw := newTestMiddleware(map[string]*CallerIdentity{
+		"atk-token": {Role: RoleEndpointKey, Username: "key1", EndpointName: "support"},
+	})
+
+	called := false
+	handler := mw.Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/version", nil)
+	req.Header.Set("Authorization", "Bearer atk-token")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden || called {
+		t.Fatalf("Authenticate must reject endpoint keys: code=%d called=%v", w.Code, called)
+	}
+
+	allowed := false
+	chat := mw.AuthenticateEndpointKey(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caller := CallerFromContext(r.Context())
+		allowed = caller != nil && caller.Role == RoleEndpointKey && caller.EndpointName == "support"
+	}))
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/enterprise/endpoints/support/v1/chat/completions", nil)
+	req2.Header.Set("Authorization", "Bearer atk-token")
+	w2 := httptest.NewRecorder()
+	chat.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusOK || !allowed {
+		t.Fatalf("AuthenticateEndpointKey must accept endpoint keys: code=%d allowed=%v", w2.Code, allowed)
+	}
+
+	authzCalled := false
+	authz := mw.RequireAuthz(ActionList, "status", nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authzCalled = true
+	}))
+	req3 := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	req3.Header.Set("Authorization", "Bearer atk-token")
+	w3 := httptest.NewRecorder()
+	authz.ServeHTTP(w3, req3)
+	if w3.Code != http.StatusForbidden || authzCalled {
+		t.Fatalf("RequireAuthz must reject endpoint keys: code=%d called=%v", w3.Code, authzCalled)
+	}
+}

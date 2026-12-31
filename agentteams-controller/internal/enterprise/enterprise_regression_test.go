@@ -679,3 +679,63 @@ func TestLogoutRejectsNonEnterpriseToken(t *testing.T) {
 		t.Fatalf("atep_ prefix must be rejected as not applicable, got %v", err)
 	}
 }
+
+type concurrencyTrackingDirectory struct {
+	*MockDirectory
+	active atomic.Int32
+	max    atomic.Int32
+	delay  time.Duration
+}
+
+func (d *concurrencyTrackingDirectory) Users(ctx context.Context) ([]Identity, error) {
+	n := d.active.Add(1)
+	for {
+		m := d.max.Load()
+		if n <= m || d.max.CompareAndSwap(m, n) {
+			break
+		}
+	}
+	time.Sleep(d.delay)
+	d.active.Add(-1)
+	return d.MockDirectory.Users(ctx)
+}
+
+func TestConcurrentSyncIsSerialized(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := testService(t)
+	dir := &concurrencyTrackingDirectory{MockDirectory: NewMockDirectory(), delay: 50 * time.Millisecond}
+	svc.dir = dir
+	rules := []Rule{{DepartmentID: 1, PermissionLevel: 1}, {DepartmentID: 2, Teams: []string{"ops"}}}
+	plan, err := svc.Preview(ctx, &rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := svc.Sync(ctx, plan.Revision, &rules, false)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	succeeded := 0
+	for err := range errs {
+		if err == nil {
+			succeeded++
+			continue
+		}
+		if errorStatus(t, err) != http.StatusConflict {
+			t.Fatalf("concurrent sync failed unexpectedly: %v", err)
+		}
+	}
+	if succeeded != 1 {
+		t.Fatalf("concurrent syncs succeeded=%d, want exactly 1 (second must see the updated revision)", succeeded)
+	}
+	if got := dir.max.Load(); got != 1 {
+		t.Fatalf("directory reads overlapped across concurrent syncs: max=%d, want 1", got)
+	}
+}

@@ -272,6 +272,30 @@ controller:
   speechSecret: ""
   # Set AGENTTEAMS_VOICE_NAVIGATION_MODEL here to override credentials.defaultModel for voice navigation.
   env: {}
+  # Enterprise edition API (opt-in, experimental). See docs/design/enterprise.md.
+  enterprise:
+    enabled: false
+    mock: false
+    mcpEnabled: false
+    cloudEnabled: false
+    autoscaleEnabled: false
+    # JSON map name -> {kind:"remote"|"managed", url, token, image, vpc}.
+    targets: ""
+    # Dashboard base used for SSO redirects; defaults to the unified Dashboard URL.
+    dashboardURL: ""
+    wecom:
+      mock: false
+      enabled: ""            # "true"/"false" to force enable/disable when credentials exist
+      # Optional Secret containing AGENTTEAMS_WECOM_CORP_ID / _AGENT_ID / _SECRET.
+      existingSecret: ""
+      corpId: ""
+      agentId: ""
+      secret: ""
+      apiBase: ""
+      oauthBase: ""
+      rootDepartment: 1
+      redirectURL: ""
+      syncIntervalSeconds: 0
   timezone: "Asia/Shanghai"
   uninstallHook:
     # When enabled, helm uninstall first runs a Job that deletes all
@@ -381,6 +405,8 @@ copawGate:
 # Auto-enable on managed Higress unless an external Dashboard is configured.
 dashboard:
   enabled: null # explicit true/false overrides automatic selection
+  # Dashboard-side enterprise UI/proxy switch (AGENTTEAMS_ENTERPRISE_ENABLED).
+  enterpriseEnabled: true
   image:
     repository: higress-registry.cn-hangzhou.cr.aliyuncs.com/agentteams/agentteams-dashboard
     tag: "" # defaults to the global image tag, built for /dashboard

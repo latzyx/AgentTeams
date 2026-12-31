@@ -7,8 +7,9 @@ implementation (`agentteams-dashboard`).
 
 The enterprise API is **disabled by default**. Enable it explicitly with
 `AGENTTEAMS_ENTERPRISE_ENABLED=1`; experimental capabilities have their own
-additional flags (see Configuration). The backend and Dashboard are not yet
-wired into Helm values or the local installer (see Deployment notes).
+additional flags (see Configuration). Helm exposes these settings under
+`controller.enterprise.*` and `dashboard.enterpriseEnabled`; the local
+installer still relies on container environment variables (see Deployment notes).
 
 ## Implementation status
 
@@ -384,14 +385,20 @@ the endpoint. Reusing the published `atw_` consumer end-to-end is a follow-up.
   cap, no CRD schema/watch/GC). Only Human resources are Kubernetes CRDs. A
   future iteration should migrate long-lived resources to CRDs; until then the
   document is covered by the object-storage backup/restore notes.
-- **Deployment integration not yet complete**: the repository does not ship
-  Helm values / installer env templates / gateway `/api/v1` routes for this
-  API. Operators must register the Controller API under `/api/v1` at the
-  gateway/reverse proxy, set `AGENTTEAMS_ENTERPRISE_DASHBOARD_URL` to the
-  Dashboard base (root-path deployments must set `/`), and run a single
-  Controller replica (or sticky sessions) due to in-memory sessions. The
-  Dashboard currently hardcodes `/dashboard` detection in places; root-path
-  UI support is a Dashboard/Helm follow-up.
+- **Deployment integration**: the Helm chart exposes the enterprise settings
+  under `controller.enterprise.*` (`enabled`, `mock`, `mcpEnabled`,
+  `cloudEnabled`, `autoscaleEnabled`, `targets`, `dashboardURL`, and
+  `wecom.*` including an optional `wecom.existingSecret` for credentials) and
+  `dashboard.enterpriseEnabled`. The Dashboard serves login, endpoint
+  invocation and enterprise APIs through same-origin Next.js proxy routes and
+  supports both root-path and `/dashboard` deployments, so registering
+  `/api/v1` at the gateway is optional (only needed for direct Controller API
+  access or the default WeCom callback when `AGENTTEAMS_WECOM_REDIRECT_URL` is
+  not set). Set `AGENTTEAMS_ENTERPRISE_DASHBOARD_URL` (or Helm
+  `controller.enterprise.dashboardURL`) to the Dashboard base for SSO
+  redirects, and run a single Controller replica (or sticky sessions) due to
+  in-memory sessions. The local installer (website repo) does not ship
+  enterprise env templates yet; set the `AGENTTEAMS_*` variables directly.
 - Rollback: set `AGENTTEAMS_ENTERPRISE_ENABLED=0` (routes and authenticator are
   no longer mounted) and optionally remove the `enterprise/` storage prefix.
   Enabling mock mode in production is explicitly unsupported.

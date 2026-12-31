@@ -104,6 +104,8 @@ spec:
             {{- end }}
             - name: AGENTTEAMS_CONTROLLER_URL
               value: {{ include "agentteams.controller.internalURL" . | quote }}
+            - name: AGENTTEAMS_ENTERPRISE_ENABLED
+              value: {{ .Values.dashboard.enterpriseEnabled | quote }}
             - name: AGENTTEAMS_MATRIX_URL
               value: {{ include "agentteams.matrix.internalURL" . | quote }}
             - name: NEXT_PUBLIC_MATRIX_API_URL
