@@ -1,0 +1,191 @@
+package enterprise
+
+// Department is one node of the synced enterprise organization tree.
+type Department struct {
+	ID       int    `json:"id"`
+	ParentID int    `json:"parentId"`
+	Name     string `json:"name"`
+	Order    int    `json:"order"`
+}
+
+// Rule grants access to members whose primary department matches DepartmentID.
+type Rule struct {
+	DepartmentID    int      `json:"departmentId"`
+	Teams           []string `json:"teams,omitempty"`
+	Workers         []string `json:"workers,omitempty"`
+	PermissionLevel int      `json:"permissionLevel,omitempty"`
+}
+
+// Member is one synced directory user bound to a Human CR.
+type Member struct {
+	DepartmentID    int      `json:"departmentId"`
+	Teams           []string `json:"teams,omitempty"`
+	Workers         []string `json:"workers,omitempty"`
+	PermissionLevel int      `json:"permissionLevel"`
+	Name            string   `json:"name"`
+	UserID          string   `json:"userId"`
+	Human           string   `json:"human"`
+	Position        string   `json:"position,omitempty"`
+	Phase           string   `json:"phase,omitempty"`
+	Active          bool     `json:"active"`
+	Leader          bool     `json:"leader,omitempty"`
+}
+
+// Organization is the GET /organization payload.
+type Organization struct {
+	Departments  []Department `json:"departments"`
+	Members      []Member     `json:"members"`
+	Rules        []Rule       `json:"rules"`
+	Incomplete   bool         `json:"incomplete,omitempty"`
+	PendingRules []Rule       `json:"pendingRules,omitempty"`
+	SyncNotice   string       `json:"syncNotice,omitempty"`
+	SyncedAt     string       `json:"syncedAt,omitempty"`
+}
+
+// Change is one member transition in a sync preview.
+type Change struct {
+	Action string  `json:"action"`
+	Before *Member `json:"before,omitempty"`
+	After  Member  `json:"after"`
+}
+
+// Plan is the POST /organization/preview payload and the body stored in the
+// preview revision checked by /organization/sync.
+type Plan struct {
+	Revision          string       `json:"revision"`
+	Departments       []Department `json:"departments"`
+	Changes           []Change     `json:"changes"`
+	Removed           []Department `json:"removed"`
+	Total             int          `json:"total"`
+	Rules             []Rule       `json:"rules"`
+	Issues            []string     `json:"issues"`
+	NeedsConfirmation bool         `json:"needsConfirmation"`
+}
+
+// EndpointVersion is one staged/published endpoint release.
+type EndpointVersion struct {
+	Version   string `json:"version"`
+	Target    string `json:"target,omitempty"`
+	Worker    string `json:"worker,omitempty"`
+	Note      string `json:"note,omitempty"`
+	Image     string `json:"image,omitempty"`
+	CreatedAt string `json:"createdAt"`
+	// WorkerKey is write-only: stored for callers, never echoed by GET.
+	WorkerKey string `json:"workerKey,omitempty"`
+}
+
+// EndpointKey is one issued caller key. Only its hash is persisted.
+type EndpointKey struct {
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	Expires string `json:"expires"`
+	Hash    string `json:"hash,omitempty"`
+}
+
+// Endpoint is one production service release lane.
+type Endpoint struct {
+	Name          string            `json:"name"`
+	Active        string            `json:"active"`
+	Enabled       bool              `json:"enabled"`
+	Previous      string            `json:"previous,omitempty"`
+	Revision      string            `json:"revision"`
+	Departments   []int             `json:"departments,omitempty"`
+	MaxConcurrent int               `json:"maxConcurrent"`
+	Versions      []EndpointVersion `json:"versions"`
+	Keys          []EndpointKey     `json:"keys,omitempty"`
+}
+
+// ToolPolicy is one worker's MCP tool-level authorization.
+type ToolPolicy struct {
+	Server   string   `json:"server"`
+	Worker   string   `json:"worker"`
+	Tools    []string `json:"tools"`
+	Revision string   `json:"revision"`
+}
+
+// VPC is an enterprise cloud VPC attachment.
+type VPC struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	CIDR      string `json:"cidr"`
+	Region    string `json:"region"`
+	Provider  string `json:"provider"`
+	Status    string `json:"status"`
+	CreatedAt string `json:"createdAt"`
+}
+
+// RemoteAgent is an externally hosted agent adopted without changing its
+// runtime environment.
+type RemoteAgent struct {
+	Name         string `json:"name"`
+	Runtime      string `json:"runtime"`
+	Endpoint     string `json:"endpoint"`
+	Token        string `json:"token,omitempty"`
+	VPCID        string `json:"vpcId,omitempty"`
+	KeepRuntime  bool   `json:"keepRuntime"`
+	Status       string `json:"status"`
+	RegisteredAt string `json:"registeredAt"`
+}
+
+// CustomImage is a hosted high-code agent image.
+type CustomImage struct {
+	Name      string `json:"name"`
+	Image     string `json:"image"`
+	Digest    string `json:"digest,omitempty"`
+	Endpoint  string `json:"endpoint,omitempty"`
+	Status    string `json:"status"`
+	CreatedAt string `json:"createdAt"`
+}
+
+// AutoscalePolicy controls session-driven worker elasticity.
+type AutoscalePolicy struct {
+	Enabled              bool `json:"enabled"`
+	MinWorkers           int  `json:"minWorkers"`
+	MaxWorkers           int  `json:"maxWorkers"`
+	TargetConcurrency    int  `json:"targetConcurrency"`
+	ScaleIntervalSeconds int  `json:"scaleIntervalSeconds"`
+}
+
+// State is the persisted enterprise state document.
+type State struct {
+	Revision     string               `json:"revision,omitempty"`
+	Departments  []Department         `json:"departments"`
+	Members      []Member             `json:"members"`
+	Rules        []Rule               `json:"rules"`
+	PendingRules []Rule               `json:"pendingRules,omitempty"`
+	Incomplete   bool                 `json:"incomplete,omitempty"`
+	SyncNotice   string               `json:"syncNotice,omitempty"`
+	SyncedAt     string               `json:"syncedAt,omitempty"`
+	Policies     []ToolPolicy         `json:"policies,omitempty"`
+	Endpoints    map[string]*Endpoint `json:"endpoints,omitempty"`
+	VPCCounter   int                  `json:"vpcCounter,omitempty"`
+	VPCs         []VPC                `json:"vpcs,omitempty"`
+	RemoteAgents []RemoteAgent        `json:"remoteAgents,omitempty"`
+	Images       []CustomImage        `json:"images,omitempty"`
+	Autoscale    AutoscalePolicy      `json:"autoscale"`
+}
+
+// Resources is the GET /resources payload used by the dashboard forms.
+type Resources struct {
+	Teams               []string          `json:"teams"`
+	Workers             []WorkerResource  `json:"workers"`
+	Targets             map[string]string `json:"targets"`
+	WeCom               bool              `json:"wecom"`
+	SyncIntervalSeconds int               `json:"syncIntervalSeconds"`
+}
+
+// WorkerResource is one worker row in /resources.
+type WorkerResource struct {
+	Name      string `json:"name"`
+	Published bool   `json:"published"`
+}
+
+// SessionView is the GET /sessions row.
+type SessionView struct {
+	ID          string `json:"id"`
+	Kind        string `json:"kind"`
+	DisplayName string `json:"displayName"`
+	UserID      string `json:"userId"`
+	Issued      string `json:"issued"`
+	Expires     string `json:"expires"`
+}

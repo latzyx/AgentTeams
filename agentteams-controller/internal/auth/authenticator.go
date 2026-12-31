@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -108,6 +109,10 @@ func (c *CallerIdentity) WorkerReadable(team, workerName string) bool {
 func (c *CallerIdentity) IsWorkerScoped() bool {
 	return c.Role == RoleHuman && len(c.AccessibleWorkers) > 0
 }
+
+// ErrNotApplicable marks an authenticator that does not handle the presented
+// token shape; CompositeAuthenticator skips logging it.
+var ErrNotApplicable = errors.New("token shape not applicable")
 
 // Authenticator validates a bearer token against the local Kubernetes API and
 // returns a basic identity.

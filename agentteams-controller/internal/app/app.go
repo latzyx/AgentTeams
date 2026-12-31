@@ -25,6 +25,7 @@ import (
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/credentials"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/credprovider"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/executor"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/enterprise"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/gateway"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/initializer"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/matrix"
@@ -110,6 +111,7 @@ type App struct {
 	skillScanner  *skillscan.Client
 	envBuilder    *service.WorkerEnvBuilder
 	managerConfig *service.ManagerConfigStore
+	enterprise    *enterprise.Service
 }
 
 // New constructs the entire application dependency graph and wires everything
@@ -562,6 +564,18 @@ func (a *App) initFieldIndexers(ctx context.Context) error {
 func (a *App) initAuth(ctx context.Context) error {
 	logger := ctrl.Log.WithName("app")
 
+	entCfg := enterprise.LoadConfig()
+	var entStore enterprise.Store = enterprise.NewMemoryStore()
+	if a.oss != nil {
+		entStore = &enterprise.OSSStore{OSS: a.oss}
+	}
+	var entClient crclient.Client
+	if a.mgr != nil {
+		entClient = a.mgr.GetClient()
+	}
+	a.enterprise = enterprise.NewService(entCfg, entStore, entClient, a.namespace, a.cfg.ControllerName)
+	a.enterprise.OSS = a.oss
+
 	if a.restCfg != nil {
 		var err error
 		a.k8sClient, err = kubernetes.NewForConfig(a.restCfg)
@@ -576,11 +590,11 @@ func (a *App) initAuth(ctx context.Context) error {
 		// first so existing SA-based callers are unaffected; a Matrix token
 		// falls through to the Matrix authenticator.
 		matrixAuth := authpkg.NewMatrixTokenAuthenticator(a.mgr.GetClient(), a.namespace, a.matrix)
-		composite := authpkg.NewCompositeAuthenticator(authenticator, matrixAuth)
+		composite := authpkg.NewCompositeAuthenticator(a.enterprise, authenticator, matrixAuth)
 		enricher := authpkg.NewCREnricher(a.mgr.GetClient(), a.namespace)
 		authorizer := authpkg.NewAuthorizer()
 		a.authMw = authpkg.NewMiddleware(composite, enricher, authorizer, a.mgr.GetClient(), a.namespace)
-		logger.Info("K8s SA + Matrix token authentication enabled", "audience", a.cfg.AuthAudience)
+		logger.Info("K8s SA + Matrix + enterprise token authentication enabled", "audience", a.cfg.AuthAudience)
 	} else {
 		a.authMw = authpkg.NewMiddleware(nil, nil, authpkg.NewAuthorizer(), nil, a.namespace)
 		logger.Info("authentication disabled (no REST config)")
@@ -676,6 +690,17 @@ func (a *App) initServiceLayer(ctx context.Context) error {
 		MatrixConfig:      a.matrixConfig,
 		RemoteCache:       a.remoteClientCache,
 	})
+
+	if a.enterprise != nil {
+		prov := a.provisioner
+		a.enterprise.MatrixToken = func(ctx context.Context, username string) (string, error) {
+			creds, err := prov.EnsureHumanUser(ctx, username)
+			if err != nil {
+				return "", err
+			}
+			return creds.AccessToken, nil
+		}
+	}
 
 	a.envBuilder = service.NewWorkerEnvBuilder(cfg.WorkerEnv)
 
@@ -851,6 +876,20 @@ func (a *App) adminPasswordRotation() *credentials.AdminPasswordRotation {
 }
 
 func (a *App) initHTTPServer(_ context.Context) error {
+	if a.enterprise != nil {
+		prefix := a.cfg.ContainerPrefix
+		a.enterprise.WorkerEndpoint = func(ctx context.Context, name string) (string, error) {
+			host := prefix + name
+			if prefix == "" {
+				host = name
+			}
+			ip, err := gateway.WorkerListener(ctx, host, name)
+			if err != nil {
+				return "", err
+			}
+			return "http://" + ip + ":18961/v1/chat/completions", nil
+		}
+	}
 	a.httpServer = server.NewHTTPServer(a.cfg.HTTPAddr, server.ServerDeps{
 		DefaultBackendRuntime: a.cfg.WorkerBackendRuntime,
 		HandoffMatrix:         a.provisioner.HandoffMatrix(),
@@ -873,6 +912,7 @@ func (a *App) initHTTPServer(_ context.Context) error {
 		MatrixClient:          a.matrix,
 		PromptOriginPublicKey: a.cfg.PromptOriginPublicKey,
 		Provisioner:           a.provisioner,
+		Enterprise:            a.enterprise,
 
 		AdminPasswordRotation: a.adminPasswordRotation(),
 

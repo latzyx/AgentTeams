@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -286,7 +287,9 @@ func (c *CompositeAuthenticator) Authenticate(ctx context.Context, token string)
 			return id, nil
 		}
 		lastErr = err
-		log.Printf("[AUTH] authenticator %T failed: %v", a, err)
+		if !errors.Is(err, ErrNotApplicable) {
+			log.Printf("[AUTH] authenticator %T failed: %v", a, err)
+		}
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no authenticators configured")

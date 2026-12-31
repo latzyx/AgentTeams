@@ -1,0 +1,575 @@
+package enterprise
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
+	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+type humanLookup = v1beta1.Human
+
+// Error carries an HTTP status and user-facing message.
+type Error struct {
+	Status  int
+	Message string
+}
+
+func (e *Error) Error() string { return e.Message }
+
+func errorf(status int, format string, args ...any) error {
+	return &Error{Status: status, Message: fmt.Sprintf(format, args...)}
+}
+
+var _ = refreshCookie
+var _ = stateCleanupAt
+
+// RoleEndpointKey marks a caller authenticated by an Endpoint invocation key.
+const RoleEndpointKey = "endpoint-key"
+
+const (
+	sessionTTL     = 12 * time.Hour
+	apiTokenTTL    = 30 * time.Minute
+	ticketTTL      = 5 * time.Minute
+	loginStateTTL  = 10 * time.Minute
+	refreshCookie  = 120
+	stateCleanupAt = 1000
+)
+
+// Session is one enterprise Login session (browser) or derived API token.
+type Session struct {
+	ID              string
+	Kind            string // browser | api
+	Token           string
+	ParentID        string
+	UserName        string // Human CR name
+	DisplayName     string
+	MatrixUserID    string
+	PermissionLevel int
+	Teams           []string
+	Workers         []string
+	Issued          time.Time
+	Expires         time.Time
+	MatrixToken     string
+}
+
+type loginTicket struct {
+	UserName        string
+	DisplayName     string
+	MatrixUserID    string
+	PermissionLevel int
+	Teams           []string
+	Workers         []string
+	Expires         time.Time
+}
+
+// Service implements the enterprise capability layer: identity/org sync,
+// sessions, endpoint releases, MCP tool grants, cloud VPC/remote/managed
+// targets and autoscaling policy.
+type Service struct {
+	cfg            Config
+	store          Store
+	client         client.Client
+	namespace      string
+	controllerName string
+	dir            Directory
+
+	// OSS reads the shared MCP registry so tool discovery and resource
+	// listings match the rest of the deployment.
+	OSS oss.StorageClient
+
+	httpClient *http.Client
+
+	// MatrixToken optionally obtains a Matrix access token for a Human so the
+	// enterprise /matrix proxy can forward Matrix CS API calls. nil in mock
+	// deployments (the proxy then answers an empty, offline mock state).
+	MatrixToken func(ctx context.Context, username string) (string, error)
+
+	// WorkerEndpoint resolves the chat-completions URL of a managed Worker.
+	// nil disables live worker forwarding.
+	WorkerEndpoint func(ctx context.Context, name string) (string, error)
+
+	mu          sync.Mutex          // guards in-memory sessions, tickets and login states
+	stateMu     sync.Mutex          // serializes state load/modify/save operations
+	sessions    map[string]*Session // token -> session
+	byID        map[string]*Session // id -> session
+	tickets     map[string]*loginTicket
+	loginStates map[string]time.Time
+}
+
+// NewService constructs the enterprise service.
+func NewService(cfg Config, store Store, k8s client.Client, namespace, controllerName string) *Service {
+	if store == nil {
+		store = NewMemoryStore()
+	}
+	return &Service{
+		cfg:            cfg,
+		store:          store,
+		client:         k8s,
+		namespace:      namespace,
+		controllerName: controllerName,
+		dir:            NewDirectory(cfg),
+		httpClient:     &http.Client{Timeout: 60 * time.Second},
+		sessions:       map[string]*Session{},
+		byID:           map[string]*Session{},
+		tickets:        map[string]*loginTicket{},
+		loginStates:    map[string]time.Time{},
+	}
+}
+
+func (s *Service) Config() Config { return s.cfg }
+
+// WeComEnabled reports whether the enterprise WeCom login is configured.
+func (s *Service) WeComEnabled() bool { return s.cfg.WeComEnabled && s.dir != nil }
+
+func randomString(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		panic(fmt.Sprintf("enterprise: crypto/rand failed: %v", err))
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// NewSecretToken returns a random secret with the given prefix; 32 random
+// bytes encode to the 43-character body the dashboard validates.
+func NewSecretToken(prefix string) string { return prefix + randomString(32) }
+
+func randomHexID(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		panic(fmt.Sprintf("enterprise: crypto/rand failed: %v", err))
+	}
+	return hex.EncodeToString(b)
+}
+
+func hashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// ---------- Sessions ----------
+
+func (s *Service) issueSessionLocked(sess *Session) *Session {
+	now := time.Now()
+	sess.Issued = now
+	s.sessions[sess.Token] = sess
+	s.byID[sess.ID] = sess
+	return sess
+}
+
+func (s *Service) cleanupLocked(now time.Time) {
+	for token, sess := range s.sessions {
+		if !now.Before(sess.Expires) {
+			delete(s.sessions, token)
+			delete(s.byID, sess.ID)
+		}
+	}
+	for id, sess := range s.byID {
+		if !now.Before(sess.Expires) {
+			delete(s.byID, id)
+			delete(s.sessions, sess.Token)
+		}
+	}
+	for ticket, t := range s.tickets {
+		if !now.Before(t.Expires) {
+			delete(s.tickets, ticket)
+		}
+	}
+	for state, exp := range s.loginStates {
+		if !now.Before(exp) {
+			delete(s.loginStates, state)
+		}
+	}
+}
+
+func (s *Service) createBrowserSession(userName, displayName, matrixUserID string, level int, teams, workers []string, matrixToken string) *Session {
+	now := time.Now()
+	session := &Session{
+		ID:              randomHexID(16),
+		Kind:            "browser",
+		Token:           NewSecretToken("ates_"),
+		UserName:        userName,
+		DisplayName:     displayName,
+		MatrixUserID:    matrixUserID,
+		PermissionLevel: level,
+		Teams:           append([]string(nil), teams...),
+		Workers:         append([]string(nil), workers...),
+		Expires:         now.Add(sessionTTL),
+		MatrixToken:     matrixToken,
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleanupLocked(now)
+	return s.issueSessionLocked(session)
+}
+
+func (s *Service) sessionByToken(token string) *Session {
+	if !strings.HasPrefix(token, "ates_") {
+		return nil
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess := s.sessions[token]
+	if sess == nil || !now.Before(sess.Expires) {
+		return nil
+	}
+	cp := *sess
+	return &cp
+}
+
+// IssueAPIToken creates a short-lived token scoped to the caller's identity.
+func (s *Service) IssueAPIToken(caller *authpkg.CallerIdentity, rawToken string) (*Session, error) {
+	if caller == nil {
+		return nil, errors.New("authentication required")
+	}
+	now := time.Now()
+	expires := now.Add(apiTokenTTL)
+	parentID := ""
+	displayName := caller.Username
+	matrixUserID := caller.MatrixUserID
+	teams := append([]string(nil), caller.Teams...)
+	workers := append([]string(nil), caller.AccessibleWorkers...)
+	if parent := s.sessionByToken(rawToken); parent != nil {
+		parentID = parent.ID
+		displayName = parent.DisplayName
+		matrixUserID = parent.MatrixUserID
+		if parent.Expires.Before(expires) {
+			expires = parent.Expires
+		}
+	}
+	if matrixUserID == "" {
+		matrixUserID = "@" + caller.Username + ":" + s.cfg.MatrixDomain
+	}
+	session := &Session{
+		ID:              randomHexID(16),
+		Kind:            "api",
+		Token:           NewSecretToken("ates_"),
+		ParentID:        parentID,
+		UserName:        caller.Username,
+		DisplayName:     displayName,
+		MatrixUserID:    matrixUserID,
+		PermissionLevel: caller.HumanPermissionLevel,
+		Teams:           teams,
+		Workers:         workers,
+		Expires:         expires,
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleanupLocked(now)
+	s.issueSessionLocked(session)
+	return session, nil
+}
+
+// ListSessions returns all active sessions.
+func (s *Service) ListSessions() []SessionView {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleanupLocked(now)
+	out := make([]SessionView, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		out = append(out, SessionView{
+			ID:          sess.ID,
+			Kind:        sess.Kind,
+			DisplayName: sess.DisplayName,
+			UserID:      sess.MatrixUserID,
+			Issued:      sess.Issued.UTC().Format(time.RFC3339),
+			Expires:     sess.Expires.UTC().Format(time.RFC3339),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Issued != out[j].Issued {
+			return out[i].Issued > out[j].Issued
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// RevokeSession removes a session and any API tokens derived from it.
+func (s *Service) RevokeSession(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleanupLocked(time.Now())
+	sess := s.byID[id]
+	if sess == nil {
+		return false
+	}
+	removed := map[string]bool{id: true}
+	for _, candidate := range s.sessions {
+		if candidate.ParentID == id {
+			removed[candidate.ID] = true
+		}
+	}
+	for token, candidate := range s.sessions {
+		if removed[candidate.ID] {
+			delete(s.sessions, token)
+			delete(s.byID, candidate.ID)
+		}
+	}
+	return true
+}
+
+// Logout revokes the enterprise session that owns rawToken.
+func (s *Service) Logout(rawToken string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleanupLocked(time.Now())
+	sess := s.sessions[rawToken]
+	if sess == nil {
+		return false
+	}
+	id := sess.ID
+	removed := map[string]bool{id: true}
+	for _, candidate := range s.sessions {
+		if candidate.ParentID == id {
+			removed[candidate.ID] = true
+		}
+	}
+	for token, candidate := range s.sessions {
+		if removed[candidate.ID] {
+			delete(s.sessions, token)
+			delete(s.byID, candidate.ID)
+		}
+	}
+	return true
+}
+
+// ---------- Authentication ----------
+
+// Authenticate implements auth.Authenticator for enterprise session tokens
+// (ates_) and Endpoint invocation keys (atk_).
+func (s *Service) Authenticate(ctx context.Context, token string) (*authpkg.CallerIdentity, error) {
+	if strings.HasPrefix(token, "atep_") || strings.HasPrefix(token, "atk_") {
+		return s.authenticateEndpointKey(ctx, token)
+	}
+	if !strings.HasPrefix(token, "ates_") {
+		return nil, fmt.Errorf("%w: not an enterprise token", authpkg.ErrNotApplicable)
+	}
+	sess := s.sessionByToken(token)
+	if sess == nil {
+		return nil, errors.New("enterprise session expired or revoked")
+	}
+	return s.identityForSession(ctx, sess), nil
+}
+
+func (s *Service) authenticateEndpointKey(ctx context.Context, token string) (*authpkg.CallerIdentity, error) {
+	state, err := s.store.Load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hash := hashToken(token)
+	now := time.Now()
+	for _, ep := range state.Endpoints {
+		for _, key := range ep.Keys {
+			if subtle.ConstantTimeCompare([]byte(key.Hash), []byte(hash)) != 1 {
+				continue
+			}
+			if exp, err := time.Parse(time.RFC3339, key.Expires); err != nil || !now.Before(exp) {
+				return nil, errors.New("endpoint key expired")
+			}
+			return &authpkg.CallerIdentity{Role: RoleEndpointKey, Username: key.ID}, nil
+		}
+	}
+	return nil, errors.New("invalid endpoint key")
+}
+
+// identityForSession resolves the caller identity, preferring the current
+// Human CR so permission changes apply to existing sessions immediately.
+func (s *Service) identityForSession(ctx context.Context, sess *Session) *authpkg.CallerIdentity {
+	level := sess.PermissionLevel
+	teams := append([]string(nil), sess.Teams...)
+	workers := append([]string(nil), sess.Workers...)
+	if s.client != nil && sess.UserName != "" {
+		var human humanLookup
+		if err := s.client.Get(ctx, client.ObjectKey{Name: sess.UserName, Namespace: s.namespace}, &human); err == nil {
+			level = human.Spec.PermissionLevel
+			teams = append([]string(nil), human.Spec.AccessibleTeams...)
+			workers = append([]string(nil), human.Spec.AccessibleWorkers...)
+		}
+	}
+	matrixUserID := sess.MatrixUserID
+	if matrixUserID == "" {
+		matrixUserID = "@" + sess.UserName + ":" + s.cfg.MatrixDomain
+	}
+	switch level {
+	case 1:
+		return &authpkg.CallerIdentity{
+			Role:                 authpkg.RoleAdmin,
+			Username:             sess.UserName,
+			MatrixUserID:         matrixUserID,
+			HumanPermissionLevel: 1,
+		}
+	case 2:
+		return &authpkg.CallerIdentity{
+			Role:                 authpkg.RoleHuman,
+			Username:             sess.UserName,
+			MatrixUserID:         matrixUserID,
+			HumanPermissionLevel: 2,
+			Teams:                teams,
+		}
+	default:
+		return &authpkg.CallerIdentity{
+			Role:                 authpkg.RoleHuman,
+			Username:             sess.UserName,
+			MatrixUserID:         matrixUserID,
+			HumanPermissionLevel: 3,
+			AccessibleWorkers:    workers,
+		}
+	}
+}
+
+// SessionForToken exposes the internal session for the matrix proxy.
+func (s *Service) SessionForToken(token string) *Session { return s.sessionByToken(token) }
+
+// ---------- WeCom login ----------
+
+// StartLogin records a login state and returns the IdP authorize URL.
+func (s *Service) StartLogin(redirectURI string) (string, error) {
+	if !s.WeComEnabled() {
+		return "", errors.New("wecom login is not configured")
+	}
+	state := randomString(16)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleanupLocked(time.Now())
+	s.loginStates[state] = time.Now().Add(loginStateTTL)
+	return s.dir.AuthorizeURL(state, redirectURI), nil
+}
+
+// ConsumeLoginState validates and removes a login state.
+func (s *Service) ConsumeLoginState(state string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exp, ok := s.loginStates[state]
+	if !ok || !time.Now().Before(exp) {
+		delete(s.loginStates, state)
+		return false
+	}
+	delete(s.loginStates, state)
+	return true
+}
+
+// ValidLoginState reports whether state is a live pending login state without
+// consuming it.
+func (s *Service) ValidLoginState(state string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exp, ok := s.loginStates[state]
+	return ok && time.Now().Before(exp)
+}
+
+// FailRedirect is the dashboard URL for a failed WeCom login.
+func (s *Service) FailRedirect() string {
+	return s.cfg.DashboardBase + "/?reason=wecom"
+}
+
+// SuccessRedirect is the dashboard callback URL that receives the ticket cookie.
+func (s *Service) SuccessRedirect() string {
+	return s.cfg.DashboardBase + "/api/auth/wecom"
+}
+
+// CompleteLogin resolves the auth code, matches it to a synced member and
+// creates a one-use ticket.
+func (s *Service) CompleteLogin(ctx context.Context, code string) (string, error) {
+	if !s.WeComEnabled() {
+		return "", errors.New("wecom login is not configured")
+	}
+	identity, err := s.dir.ResolveCode(ctx, code)
+	if err != nil {
+		return "", err
+	}
+	state, err := s.store.Load(ctx)
+	if err != nil {
+		return "", err
+	}
+	var member *Member
+	for i := range state.Members {
+		if state.Members[i].UserID == identity.UserID && state.Members[i].Active {
+			member = &state.Members[i]
+			break
+		}
+	}
+	if member == nil {
+		return "", errors.New("该企业成员尚未同步或已停用")
+	}
+	matrixUserID := "@" + member.Human + ":" + s.cfg.MatrixDomain
+	if s.client != nil {
+		var human humanLookup
+		if err := s.client.Get(ctx, client.ObjectKey{Name: member.Human, Namespace: s.namespace}, &human); err == nil && human.Status.MatrixUserID != "" {
+			matrixUserID = human.Status.MatrixUserID
+		}
+	}
+	ticket := randomString(32)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleanupLocked(time.Now())
+	s.tickets[ticket] = &loginTicket{
+		UserName:        member.Human,
+		DisplayName:     member.Name,
+		MatrixUserID:    matrixUserID,
+		PermissionLevel: member.PermissionLevel,
+		Teams:           append([]string(nil), member.Teams...),
+		Workers:         append([]string(nil), member.Workers...),
+		Expires:         time.Now().Add(ticketTTL),
+	}
+	return ticket, nil
+}
+
+// ExchangeTicket consumes a one-use ticket and creates a browser session.
+// It returns the dashboard login payload and the session.
+func (s *Service) ExchangeTicket(ctx context.Context, ticket string) (map[string]any, *Session, error) {
+	s.mu.Lock()
+	entry := s.tickets[ticket]
+	now := time.Now()
+	if entry == nil || !now.Before(entry.Expires) {
+		delete(s.tickets, ticket)
+		s.mu.Unlock()
+		return nil, nil, errors.New("登录凭据无效或已过期")
+	}
+	delete(s.tickets, ticket)
+	cp := *entry
+	s.mu.Unlock()
+
+	matrixToken := ""
+	if s.MatrixToken != nil {
+		tokenCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if token, err := s.MatrixToken(tokenCtx, cp.UserName); err == nil {
+			matrixToken = token
+		}
+		cancel()
+	}
+	session := s.createBrowserSession(cp.UserName, cp.DisplayName, cp.MatrixUserID, cp.PermissionLevel, cp.Teams, cp.Workers, matrixToken)
+	teams := cp.Teams
+	if teams == nil {
+		teams = []string{}
+	}
+	payload := map[string]any{
+		"name":            cp.UserName,
+		"matrixUserId":    cp.MatrixUserID,
+		"token":           session.Token,
+		"permissionLevel": cp.PermissionLevel,
+		"teams":           teams,
+	}
+	return payload, session, nil
+}
+
+// LoginPayloadForTicket is a test helper alias kept unexported in tests.
+func newTicketForTest(userName, displayName, matrixUserID string, level int, teams, workers []string) *loginTicket {
+	return &loginTicket{UserName: userName, DisplayName: displayName, MatrixUserID: matrixUserID, PermissionLevel: level, Teams: teams, Workers: workers, Expires: time.Now().Add(ticketTTL)}
+}
