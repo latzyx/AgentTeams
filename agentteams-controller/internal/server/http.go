@@ -829,6 +829,15 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 		mux.Handle("GET /api/v1/enterprise/organization", enterpriseRoute(false, http.HandlerFunc(ent.Organization)))
 		mux.Handle("POST /api/v1/enterprise/organization/preview", enterpriseRoute(false, http.HandlerFunc(ent.OrganizationPreview)))
 		mux.Handle("POST /api/v1/enterprise/organization/sync", enterpriseRoute(false, http.HandlerFunc(ent.OrganizationSync)))
+		// Configurable multi-source directory sync (admin only).
+		mux.Handle("GET /api/v1/enterprise/sync-sources", enterpriseRoute(false, http.HandlerFunc(ent.SyncSources)))
+		mux.Handle("POST /api/v1/enterprise/sync-sources", enterpriseRoute(false, http.HandlerFunc(ent.CreateSyncSource)))
+		mux.Handle("GET /api/v1/enterprise/sync-sources/{id}", enterpriseRoute(false, http.HandlerFunc(ent.SyncSource)))
+		mux.Handle("PUT /api/v1/enterprise/sync-sources/{id}", enterpriseRoute(false, http.HandlerFunc(ent.UpdateSyncSource)))
+		mux.Handle("DELETE /api/v1/enterprise/sync-sources/{id}", enterpriseRoute(false, http.HandlerFunc(ent.DeleteSyncSource)))
+		mux.Handle("POST /api/v1/enterprise/sync-sources/{id}/sync", enterpriseRoute(false, http.HandlerFunc(ent.RunSyncSource)))
+		mux.Handle("POST /api/v1/enterprise/sync-sources/{id}/preview", enterpriseRoute(false, http.HandlerFunc(ent.PreviewSyncSource)))
+		mux.Handle("GET /api/v1/enterprise/sync-sources/{id}/runs", enterpriseRoute(false, http.HandlerFunc(ent.SyncSourceRuns)))
 		mux.Handle("GET /api/v1/enterprise/resources", enterpriseRoute(false, http.HandlerFunc(ent.Resources)))
 		// Enterprise agent team sharing.
 		mux.Handle("GET /api/v1/enterprise/agent-shares", enterpriseRoute(false, http.HandlerFunc(ent.AgentShares)))

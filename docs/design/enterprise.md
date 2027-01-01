@@ -25,6 +25,7 @@ installer still relies on container environment variables (see Deployment notes)
 | Cloud hosting + enterprise VPC | Configurable adapter; local provider only | Flag `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED`. `Service.Cloud` is a replaceable `CloudProvider` adapter; the default local provider records attachments and reports connectivity without provisioning real cloud network resources. A real cloud provider adapter is required before production use. |
 | Remote agents / custom images | Implemented remote forwarding; image hosting registry-only | Flag `AGENTTEAMS_ENTERPRISE_CLOUD_ENABLED`. Remote agents are callable as Endpoint targets and their bearer token is stored in the secret store (not `state.json`). Custom images are validated registration records exposed as managed deployment targets; building/running image containers is not implemented in the controller. |
 | Enterprise agent team sharing (`agent-shares`) | Implemented (Workers and managed Agents) | Administrator-managed shares grant a team `read` or `use` access to a Worker or managed Agent. Shares are additive to `accessibleTeams`/`accessibleWorkers` and WeCom rule scopes (union, never narrowing). Shared usage is attributed to the borrowing team in the quota hierarchy. |
+| Multi-source directory sync (`sync-sources`) | Implemented (IM wecom/mock, database postgres/mysql, HTTP API; extensible registry) | Administrators configure multiple directory sources (IM, SQL database, HTTP API) with field mapping, scope filters, schedules and write-only credentials in the secret store. Manual and scheduled runs diff and apply departments/members to the organization, write Human CRs, revoke offboarded sessions, record run/diff history and audit events. |
 
 All responses are JSON. Errors are `{"error":"<message>"}` with an appropriate
 HTTP status (400/401/403/404/409/429/502/503). Request bodies must be a single
@@ -117,7 +118,8 @@ Per-route authorization:
   `organization/preview`, `organization/sync`, `sessions*` (list/revoke),
   `agent-shares` create/update/delete, `endpoints` mutations,
   `mcp/*` grants/tool discovery,
-  `cloud/*` / `remote-agents/*` / `images/*` mutations, `autoscale/*`.
+  `cloud/*` / `remote-agents/*` / `images/*` mutations, `autoscale/*`,
+  `sync-sources*` (all operations, including list/get/runs).
 
 Human permission levels follow the existing controller scale: `1` admin,
 `2` team-scoped, `3` worker-scoped. Enterprise sessions resolve their current
@@ -189,7 +191,9 @@ Matrix account creation; no initial password is written).
   (`EnsureDeactivated`) and their enterprise sessions revoked. A failure marks
   the state `incomplete` with `pendingRules` and `syncNotice`; the next
   preview/sync retries cleanly.
-- `GET /resources` -> `{"teams":[...],"workers":[{"name","published"}],"targets":{...},"deployTargets":{...},"mcpServers":[...],"wecom":true,"syncIntervalSeconds":3600}`.
+- `GET /resources` -> `{"teams":[...],"workers":[{"name","published"}],"targets":{...},"deployTargets":{...},"mcpServers":[...],"wecom":true,"syncSources":0,"syncIntervalSeconds":3600}`.
+  `syncSources` counts configured multi-source sync sources so the dashboard
+  organization page also unlocks without WeCom when any source exists.
   `published` reflects `agentteams.io/worker-api-domain` on the Worker.
   `deployTargets` contains only remote/managed targets; `mcpServers` lists MCP
   server names separately. `targets` is kept for dashboard compatibility and
@@ -500,6 +504,185 @@ Audit actions: `enterprise_agent_share_create`,
 `<agentKind>/<agentName>` and detail `team=<team> permission=<permission>`.
 Audit failures never block the mutation, matching other enterprise actions.
 
+## 9. Multi-source directory sync (`sync-sources`)
+
+Configurable directory sources let administrators sync departments and members
+from multiple IM platforms, SQL databases and HTTP APIs into the same
+enterprise organization shown by `GET /organization`. Every source owns its
+synchronized records (departments/members carry source provenance), so multiple
+sources can coexist with each other and with the legacy WeCom organization
+sync.
+
+### Permissions and routes
+
+All `sync-sources` routes are administrator-only (Controller admin or Human
+`permissionLevel == 1`); other callers receive `403`. Mounted when the
+enterprise API is enabled (`AGENTTEAMS_ENTERPRISE_ENABLED=1`). All mutations are
+recorded in the audit trail.
+
+| Method & path (under `/api/v1/enterprise`) | Body / result |
+|---|---|
+| `GET /sync-sources` | `200 [SyncSourceView]` (redacted, sorted by id) |
+| `POST /sync-sources` | `SyncSourceInput`; `201 SyncSourceView`; duplicate id `409` |
+| `GET /sync-sources/{id}` | `200 SyncSourceView`; unknown `404` |
+| `PUT /sync-sources/{id}` | `SyncSourceInput`; `200 SyncSourceView`; unknown `404`; stale `revision` or provider change `409` |
+| `DELETE /sync-sources/{id}?revision=` | `204`; unknown `404`; stale revision `409` |
+| `POST /sync-sources/{id}/sync` | optional `{"dryRun":false}`; `200 SyncRun`; upstream failure `502` |
+| `POST /sync-sources/{id}/preview` | optional body ignored; equivalent to dry-run `sync`; `200 SyncRun` with `status:"preview"` |
+| `GET /sync-sources/{id}/runs` | `200 [SyncRun]` newest first; unknown source `404` |
+
+Error responses keep the shared shape `{"error":"<message>"}`. Status codes:
+`400` invalid input/provider config, `401` unauthenticated, `403` non-admin,
+`404` unknown source, `409` duplicate id / stale revision / concurrent state
+write / source config changed during a run, `502` provider fetch or data
+validation failure, `503` Kubernetes client unavailable when Human CRs must be
+written. `dryRun` previews are not appended to run history; failed real runs
+are appended with `status:"failed"` and `error`.
+
+Audit actions: `enterprise_sync_source_create`, `_update`, `_delete`, `_sync`.
+
+### Configuration model
+
+`SyncSourceInput` (write-only credentials):
+
+```json
+{
+  "id": "hr-wecom",
+  "name": "企业微信总部",
+  "kind": "im",
+  "provider": "wecom",
+  "enabled": true,
+  "options": {"apiBase": "https://qyapi.weixin.qq.com", "rootDepartmentId": "1"},
+  "credentials": {"corpId": "...", "corpSecret": "..."},
+  "mapping": {
+    "departmentId": "dept_id", "departmentParentId": "parent_id",
+    "departmentName": "name", "departmentOrder": "order",
+    "userId": "user_id", "userName": "name",
+    "userDepartments": "dept_ids", "userMainDepartment": "main_dept",
+    "userPosition": "position", "userLeader": "is_leader", "userActive": "active"
+  },
+  "scope": {"departmentIds": ["1"], "includeDisabled": false},
+  "schedule": {"intervalSeconds": 3600},
+  "revision": "optional-on-update"
+}
+```
+
+- `id` is optional on `POST` (a `src-<12 hex>` id is generated). Explicit ids
+  must match `^[a-z0-9][a-z0-9-]{0,63}$`. `kind` is `im`, `database` or `api`;
+  `provider` is the adapter name registered for that kind. Changing
+  `kind`/`provider` on an existing source is rejected with `409`.
+- `enabled` defaults to `true`; it gates scheduled runs only, manual runs remain
+  allowed.
+- `schedule.intervalSeconds`: `0` (default) = manual only; otherwise `1` to
+  `2592000` (30 days). The controller ticks scheduled sources every 30 seconds;
+  a due source is claimed by persisting `lastAttemptAt` before fetching so
+  overlapping ticks/replicas do not double-run it.
+- Credentials are never stored in `state.json` and never returned. On update,
+  an omitted `credentials` map keeps existing values, `""` deletes a field and
+  `"***"` keeps the existing value (so a GET view can be PUT back). Values are
+  stored in the enterprise SecretStore under `sync-<id>`; the state document
+  only records credential field names.
+- `SyncSourceView` returns the stored fields plus `credentialsSet`
+  (`{"<field>": true}`) and `lastRun`. It also exposes runtime metadata
+  `lastAttemptAt`, `lastRunAt`, `lastStatus`, `lastError`.
+- `revision` is optional on `PUT`/`DELETE`; when supplied it must match the
+  current revision or the request fails with `409`. Every successful update
+  rotates it. `PUT` replaces `name`, `options`, `mapping`, `scope` and
+  `schedule` with the submitted values (clients should send the full
+  configuration, typically the GET view); `credentials` and `enabled` merge as
+  described above.
+
+### Providers
+
+Providers are looked up by `kind/provider` in the global registry. Built-in
+providers:
+
+| Kind/Provider | Credentials | Options | Notes |
+|---|---|---|---|
+| `im/wecom` | `corpId`, `corpSecret` | `apiBase` (default `https://qyapi.weixin.qq.com`), `rootDepartmentId` (default `1`) | Wraps the existing WeCom directory client (`department/list` + `user/list` with `fetch_child=1`). Fixed schema; `mapping` ignored. |
+| `im/mock` | — | — | Built-in mock directory; rejected with `400` unless `AGENTTEAMS_ENTERPRISE_MOCK=1`. |
+| `database/postgres` | `dsn`, or `password` with options `host`/`database`/`user` | `departmentsQuery`, `usersQuery` (required), `host`, `port` (default 5432), `database`, `user`, `sslmode` (default `disable`), `timeoutSeconds` (1-120, default 15), `maxRows` (default 10000) | Uses `pgx/v5` stdlib driver. Queries must return department and user rows. |
+| `database/mysql` | `dsn`, or `password` with options `host`/`database`/`user` | Same as postgres; `port` default 3306 | Uses `go-sql-driver/mysql` (`parseTime=true`, `charset=utf8mb4`). |
+| `api/http` | `token` (Bearer), `apiKey` (header, default `X-API-Key`), or `username`+`password` (Basic) | `url` plus `departmentsPath`/`usersPath` (JSON dot paths, defaults `departments`/`users`), **or** `departmentsUrl` + `usersUrl` (arrays; optional `departmentsPath`/`usersPath`); `method` (`GET`/`POST`, default `GET`), `body` (JSON for POST, default `{}`), `apiKeyHeader`, `timeoutSeconds` (1-120, default 15) | 2xx JSON responses up to 4 MiB. |
+
+`mapping` maps logical fields onto provider field names (dot paths supported
+for HTTP JSON, case-insensitive fallback for SQL columns). Built-in defaults
+for SQL/API rows when a mapping field is empty: departments `id`/`departmentId`
+/`department_id`, `parentId`/`parent_id`, `name`, `order`/`sortOrder`/`sort_order`;
+users `userId`/`user_id`/`id`, `name`, `departmentIds`/`department_ids`/
+`departments`, `mainDepartmentId`/`main_department_id`/`departmentId`,
+`position`, `leader`/`isLeader`, `active`/`enabled`/`status`. Lists accept JSON
+arrays (`["d1","d2"]`), PostgreSQL array text (`{d1,d2}`) or comma/semicolon
+separated strings. Booleans accept common `true/false`, `1/0`, `active/
+disabled`, `在职/离职` spellings.
+
+`scope.departmentIds` limits the sync to the listed external department ids and
+all descendants; an unknown scoped id fails the run with `502`. Parent
+references outside the scope become roots. Users outside the scoped departments
+are treated as absent (existing members become `missing`/suspended). When
+`scope.includeDisabled` is false (default), disabled provider users are treated
+as absent; when true they are written as inactive/suspended members.
+
+### Sync semantics
+
+- **Department ids**: each source keeps a persisted external-id -> numeric id
+  mapping in `state.json` (`syncDepartmentIds`). New ids are allocated from
+  `1000000` upward, clear of legacy WeCom/API department ids, and remain stable
+  across runs. Departments removed from the source are removed from the
+  organization and reported in `diff.departmentsRemoved`.
+- **Members**: members owned by a source carry `sourceId`. `userId` is the
+  provider's external user id; `departmentId` is the mapped primary
+  department; `teams`/`workers`/`permissionLevel` are derived from the current
+  organization `rules` (same rule evaluator as WeCom sync). Human CR names are
+  `sync-<sanitized userId>-<hash6>` where `hash6` hashes `sourceId + NUL +
+  userId`, so sources never collide. Synced Human CRs set
+  `spec.identitySource = {issuer, subject}` with `issuer:"wecom"` for
+  `im/wecom` and `issuer:<sourceId>` for other sources, subject = user id, and
+  `spec.note = "sync:<sourceId>:<userId>"`.
+- Missing users are retained in `members` as inactive (`phase:"Suspended"`),
+  their Human CR is deleted through `deleteHuman` (deactivating the Matrix
+  identity via `DeactivateHuman`), and their enterprise sessions are revoked.
+  Source runs apply suspensions automatically (no `confirmOffboarding` prompt);
+  the source configuration is authoritative.
+- **Diff actions** (`diff.changes[]`, same shape as organization preview):
+  `create`, `update`, `transfer` (department changed), `restore`, `suspend`
+  (provider returned the user as inactive), `missing` (user disappeared from
+  the provider). Department diff arrays:
+  `departmentsAdded`, `departmentsUpdated`, `departmentsRemoved`.
+- **Run result** (`SyncRun`): `{id, sourceId, trigger:"manual"|"schedule",
+  status:"preview"|"succeeded"|"failed", dryRun, actor, startedAt,
+  finishedAt, durationMs, departments, members, diff, error}`. `departments`
+  and `members` count the desired departments and active members from the
+  provider snapshot. History is capped at the newest 100 runs across sources.
+- A failed Human CR apply leaves the previously saved organization state
+  untouched (Human writes are idempotent and retried on the next run) and
+  records a failed run.
+- Legacy `organization/sync` only manages members with empty `sourceId` and
+  preserves source-owned departments/members, so both sync mechanisms can run
+  side by side.
+- Deleting a source removes its configuration and secret only; already-synced
+  departments/members remain until another sync reconciles them.
+
+### Extending providers
+
+New platforms implement `enterprise.SyncProvider` and register themselves in
+an `init()` (or at startup) with `enterprise.RegisterSyncProvider`; no service,
+storage, route or handler change is required:
+
+```go
+type SyncProvider interface {
+    Kind() string        // im | database | api (or another registered kind)
+    Provider() string    // adapter name, e.g. "feishu" / "ldap"
+    Validate(cfg *SyncSource, creds map[string]string) error
+    Fetch(ctx context.Context, cfg *SyncSource, creds map[string]string) (*SyncDirectory, error)
+}
+```
+
+`Fetch` returns `SyncDirectory{Departments []SyncDepartment, Users []SyncUser}`
+with string external ids; the service applies normalization, scope filtering,
+field defaults, id mapping, rules, Human CR writes and history. The built-in
+adapters live in `internal/enterprise/sync_provider_{im,sql,http}.go`.
+
 ## Persistence and deployment notes
 
 - Enterprise state is persisted as one JSON document at `enterprise/state.json`
@@ -569,9 +752,13 @@ endpoint staging/publishing/rollback/access/keys/chat invocation, Worker
 invocation via gateway `atw_` reuse, MCP tool discovery/grants/proxy
 enforcement, scoped permission filtering, audit events, cloud provider
 adapter, remote agents (secret-store credentials), custom images, autoscale
-execution, state-cache concurrency, and enterprise agent team sharing (CRUD
+execution, state-cache concurrency, multi-source directory sync (CRUD and
+credential redaction, mock IM, WeCom/DingTalk/Feishu IM adapters, HTTP API mapping, SQLite-backed SQL adapter
+plus postgres/mysql/kingbase/sqlserver DSN builders, extensible provider registry, diffs and
+offboarding, department rules, legacy-sync coexistence, scheduling and
+concurrent runs), and enterprise agent team sharing (CRUD
 validation, scoped share reads, additive resource/endpoint/MCP visibility,
 and team-attributed quota usage). `internal/server/enterprise_handler_test.go`
-and `internal/server/agent_share_handler_test.go` verify route mounting,
+and `internal/server/agent_share_handler_test.go`, `internal/server/sync_source_handler_test.go` verify route mounting,
 middleware RBAC, `atk_` route restriction, key-authenticated chat invocation,
-and the agent-share HTTP contract with audit.
+and the agent-share HTTP contract with audit, plus the sync-source HTTP contract.

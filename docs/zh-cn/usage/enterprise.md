@@ -218,6 +218,51 @@ curl -fsS -X DELETE "$BASE/agent-shares/worker/support/sales?revision=SHARE_REVI
 
 Dashboard 对接用的完整字段、权限矩阵和错误码见 `docs/design/enterprise.md` 第 8 节。
 
+## 多源数据同步
+
+管理员可通过配置化同步源把多种 IM（内置企业微信、钉钉、飞书，以及可扩展注册的 IM 适配器）、数据库（PostgreSQL、MySQL、人大金仓 KingbaseES、SQL Server）和 HTTP API 中的部门与人员同步到组织架构。每个同步源独立管理自己的部门与成员，可与既有企业微信组织同步并存。所有 `sync-sources` 接口仅管理员可访问（Controller 管理员或 `permissionLevel=1`），写操作写入审计。
+
+Dashboard 的「组织管理」页面内置「数据同步源」管理面板（列表、新建/编辑/删除、手动执行、差异预览、运行历史），同步结果与既有组织架构统一展示：只要配置了任一同步源（或企业微信），组织页即加载数据；`GET /resources` 的 `syncSources` 字段返回已配置同步源数量。
+
+| 方法与路径（相对 `/api/v1/enterprise`） | 操作 |
+|---|---|
+| `GET /sync-sources` | 列出同步源（凭据仅返回 `credentialsSet`，不返回明文） |
+| `POST /sync-sources` | 创建同步源；同 ID 返回 409 |
+| `GET /sync-sources/{id}` | 查看单个同步源与最近一次运行 |
+| `PUT /sync-sources/{id}` | 更新同步源；可带 `revision`，过期返回 409；`credentials` 中 `""` 删除字段、`"***"` 保留原值 |
+| `DELETE /sync-sources/{id}?revision=` | 删除同步配置及凭据；已同步的组织数据保留 |
+| `POST /sync-sources/{id}/sync` | 手动执行同步，可选 `{"dryRun":true}` 只计算差异 |
+| `POST /sync-sources/{id}/preview` | 预览差异（不落库、不写 Human） |
+| `GET /sync-sources/{id}/runs` | 查看运行历史（最新在前，最多保留 100 条） |
+
+示例：配置一个企业微信同步源并预览、执行同步。
+
+```bash
+curl -fsS -X POST "$BASE/sync-sources" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{
+    "id":"hr-wecom",
+    "name":"企业微信总部",
+    "kind":"im",
+    "provider":"wecom",
+    "options":{"rootDepartmentId":"1"},
+    "credentials":{"corpId":"CORP_ID","corpSecret":"CORP_SECRET"},
+    "scope":{"departmentIds":["1"],"includeDisabled":false},
+    "schedule":{"intervalSeconds":3600}
+  }'
+
+curl -fsS -X POST "$BASE/sync-sources/hr-wecom/preview" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -fsS -X POST "$BASE/sync-sources/hr-wecom/sync" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' -d '{}'
+```
+
+IM 同步源：`kind:"im"`。企业微信 `provider:"wecom"` 凭据 `corpId`/`corpSecret`；钉钉 `provider:"dingtalk"` 凭据 `appKey`/`appSecret`（自建应用，需通讯录读取权限）；飞书 `provider:"feishu"` 凭据 `appId`/`appSecret`（需开通通讯录读取权限，`user_id_type=user_id`）。均可选 `options.apiBase` 覆盖 API 地址、`options.rootDepartmentId` 指定同步起始部门。
+
+数据库同步源使用 `kind:"database"`、`provider:"postgres"`、`"mysql"`、`"kingbase"`（人大金仓，复用 PostgreSQL 协议）或 `"sqlserver"`，在 `credentials` 中放 `dsn`（或 `password` + `options.host/database/user`），并在 `options` 中提供 `departmentsQuery`、`usersQuery`；HTTP API 同步源使用 `kind:"api"`、`provider:"http"`，配置 `options.url`（或 `departmentsUrl`+`usersUrl`）与 `mapping` 字段映射，凭据支持 `token`、`apiKey` 或 `username`/`password`。凭据只保存在企业 SecretStore（`sync-<id>`），不会进入状态文档或接口响应。
+
+同步运行时按 `mapping` 规范化外部数据，按 `scope.departmentIds` 过滤部门子树；部门 ID 从 `1000000` 起稳定分配，成员按现有部门授权规则计算权限与团队，缺失人员会停用并撤销企业会话。`schedule.intervalSeconds > 0` 且 `enabled=true` 时会按周期自动执行。上游读取或数据校验失败返回 502 并在运行历史中记录失败；配置变更、状态并发写入等冲突返回 409。完整字段、内置适配器参数与扩展接口见 `docs/design/enterprise.md` 第 9 节。
+
 ## 管理 API 与排障
 
 下表路径相对于 `/api/v1/enterprise`。管理员脚本使用既有 Controller 管理员 Bearer 令牌。写操作使用 JSON。客户端遇到 409 时应重新读取并核对变化。
@@ -235,6 +280,8 @@ Dashboard 对接用的完整字段、权限矩阵和错误码见 `docs/design/en
 | `GET /agent-shares`、`POST /agent-shares` | 查看可见共享记录（L2/L3 仅本团队/本人范围）；管理员创建共享 |
 | `GET /agent-shares/{kind}/{name}`、`GET /teams/{team}/agents` | 查询某智能体被哪些团队共享、某团队的共享智能体列表 |
 | `PUT /agent-shares/{kind}/{name}/{team}`、`DELETE /agent-shares/{kind}/{name}/{team}?revision=…` | 管理员修改权限或取消共享，需携带当前 `revision` |
+| `GET/POST /sync-sources`、`GET/PUT/DELETE /sync-sources/{id}` | 配置化多源数据同步源管理（管理员） |
+| `POST /sync-sources/{id}/sync`、`POST /sync-sources/{id}/preview`、`GET /sync-sources/{id}/runs` | 执行/预览同步与查询运行历史 |
 
 以首次发布 `support` 为例，以下三个请求分别创建候选版本、发布和授权。使用上一个成功响应里的 `revision` 替换占位符，并把示例部门编号改成 `GET /organization` 里实际的主部门编号。请求发往 `POST /endpoints/support`。
 
@@ -250,6 +297,6 @@ Dashboard 对接用的完整字段、权限矩阵和错误码见 `docs/design/en
 {"action":"access","departments":[2],"maxConcurrent":8,"revision":"PUBLISH_REVISION"}
 ```
 
-排查时先查看 Controller 审计中的 `wecom_login_denied`、`organization_sync_blocked`、`organization_sync_partial`、`endpoint_*`、`mcp_*` 和 `enterprise_agent_share_*`。同步失败先检查企微可见范围、可信 IP、应用 Secret 及 Matrix AppService 状态。登录回来提示请求无效时，检查回调源、HTTPS、Cookie、代理访问路径和系统时间。
+排查时先查看 Controller 审计中的 `wecom_login_denied`、`organization_sync_blocked`、`organization_sync_partial`、`endpoint_*`、`mcp_*`、`enterprise_agent_share_*` 和 `enterprise_sync_source_*`。同步失败先检查企微可见范围、可信 IP、应用 Secret 及 Matrix AppService 状态；多源同步失败可在 `GET /sync-sources/{id}` 的 `lastError` 和 `GET /sync-sources/{id}/runs` 中查看具体错误。登录回来提示请求无效时，检查回调源、HTTPS、Cookie、代理访问路径和系统时间。
 
 企业状态保存在本实例命名空间内带 `agentteams.io/enterprise-record` 标签的 Secret 和 Human 资源中。系统调用密钥和会话令牌仅保存摘要，供 Controller 访问上游的 Worker 凭据需要可恢复保存。限制 Secret 读取权限，配置[静态加密](https://kubernetes.io/docs/concepts/configuration/secret/)并保护备份。关闭 `enterprise.enabled` 会停用入口和定时同步，保留已有记录与 Human。需要撤销权限时，应先下线服务、吊销密钥、撤销绑定与用户授权，再关闭功能。

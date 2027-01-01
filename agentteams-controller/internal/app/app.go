@@ -195,6 +195,9 @@ func (a *App) Start(ctx context.Context) error {
 	if a.enterprise != nil && a.enterprise.Config().AutoscaleEnabled {
 		a.wg.Go(func() { a.enterprise.RunAutoscaleLoop(ctx) })
 	}
+	if a.enterprise != nil {
+		a.wg.Go(func() { a.enterprise.RunSyncLoop(ctx) })
+	}
 
 	// Run cluster initialization only after this instance becomes the leader.
 	// In embedded mode (no leader election) Elected() closes immediately.

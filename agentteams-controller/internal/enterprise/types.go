@@ -29,6 +29,9 @@ type Member struct {
 	Phase           string   `json:"phase,omitempty"`
 	Active          bool     `json:"active"`
 	Leader          bool     `json:"leader,omitempty"`
+	// SourceID identifies the configured sync source that owns this member.
+	// Empty for members synced by the legacy WeCom organization sync.
+	SourceID string `json:"sourceId,omitempty"`
 }
 
 // Organization is the GET /organization payload.
@@ -167,6 +170,12 @@ type State struct {
 	Autoscale    AutoscalePolicy      `json:"autoscale"`
 	AgentShares  []AgentShare         `json:"agentShares,omitempty"`
 
+	// Multi-source directory sync configuration and run history. Credentials
+	// live in SecretStore, never in the state document.
+	SyncSources       map[string]*SyncSource    `json:"syncSources,omitempty"`
+	SyncRuns          []SyncRun                 `json:"syncRuns,omitempty"`
+	SyncDepartmentIDs map[string]map[string]int `json:"syncDepartmentIds,omitempty"`
+
 	// etag is the object-storage version the state was loaded from (empty
 	// when the document did not exist yet). Save uses it for conditional
 	// writes; it is never serialized into the document.
@@ -220,6 +229,9 @@ type Resources struct {
 	DeployTargets       map[string]string     `json:"deployTargets"`
 	MCPServers          []string              `json:"mcpServers"`
 	WeCom               bool                  `json:"wecom"`
+	// SyncSources counts configured multi-source directory sync sources so
+	// the dashboard can enable the organization page without WeCom.
+	SyncSources         int                   `json:"syncSources"`
 	SyncIntervalSeconds int                   `json:"syncIntervalSeconds"`
 	SharedAgents        []SharedAgentResource `json:"sharedAgents"`
 }

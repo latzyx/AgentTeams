@@ -134,8 +134,8 @@ func (s *Service) Sync(ctx context.Context, revision string, rules *[]Rule, conf
 	if state.Revision != snapshot.Revision {
 		return nil, errorf(http.StatusConflict, "组织架构已变化，请重新预览")
 	}
-	state.Departments = plan.Departments
-	state.Members = members
+	state.Departments = mergeLegacyDepartments(state, plan.Departments)
+	state.Members = mergeLegacyMembers(state, members)
 	state.Rules = effectiveRules
 	state.SyncedAt = time.Now().UTC().Format(time.RFC3339)
 	state.Incomplete = false
@@ -168,6 +168,10 @@ func (s *Service) applyPlan(ctx context.Context, plan *Plan) error {
 }
 
 func (s *Service) upsertHuman(ctx context.Context, m Member) error {
+	return s.upsertHumanRecord(ctx, m, "wecom", "wecom:"+m.UserID)
+}
+
+func (s *Service) upsertHumanRecord(ctx context.Context, m Member, issuer, note string) error {
 	level := m.PermissionLevel
 	if level < 1 || level > 3 {
 		level = 3
@@ -175,7 +179,7 @@ func (s *Service) upsertHuman(ctx context.Context, m Member) error {
 	// Synced directory members are external SSO identities: set
 	// spec.identitySource so HumanReconciler's external_sso handler derives
 	// their Matrix identity and never assigns an initial password.
-	identitySource := &v1beta1.IdentitySourceSpec{Issuer: "wecom", Subject: m.UserID}
+	identitySource := &v1beta1.IdentitySourceSpec{Issuer: issuer, Subject: m.UserID}
 	key := client.ObjectKey{Name: m.Human, Namespace: s.namespace}
 	for attempt := 0; attempt < 3; attempt++ {
 		var human v1beta1.Human
@@ -191,7 +195,7 @@ func (s *Service) upsertHuman(ctx context.Context, m Member) error {
 				AccessibleTeams:   append([]string(nil), m.Teams...),
 				AccessibleWorkers: append([]string(nil), m.Workers...),
 				IdentitySource:    identitySource,
-				Note:              "wecom:" + m.UserID,
+				Note:              note,
 			}
 			if err := s.client.Create(ctx, &human); err != nil {
 				if apierrors.IsAlreadyExists(err) {
@@ -209,7 +213,7 @@ func (s *Service) upsertHuman(ctx context.Context, m Member) error {
 		human.Spec.AccessibleTeams = append([]string(nil), m.Teams...)
 		human.Spec.AccessibleWorkers = append([]string(nil), m.Workers...)
 		human.Spec.IdentitySource = identitySource
-		human.Spec.Note = "wecom:" + m.UserID
+		human.Spec.Note = note
 		if err := s.client.Update(ctx, &human); err != nil {
 			if apierrors.IsConflict(err) {
 				continue
@@ -285,6 +289,12 @@ func (s *Service) buildPlan(ctx context.Context, state *State, submitted *[]Rule
 	}
 	oldByUser := map[string]Member{}
 	for _, m := range state.Members {
+		// Members owned by configured multi-source sync sources are managed
+		// by their own sync runs and must not be offboarded by the legacy
+		// WeCom sync.
+		if m.SourceID != "" {
+			continue
+		}
 		oldByUser[m.UserID] = m
 	}
 
@@ -324,6 +334,9 @@ func (s *Service) buildPlan(ctx context.Context, state *State, submitted *[]Rule
 		finalMembers = append(finalMembers, m)
 	}
 	for _, old := range state.Members {
+		if old.SourceID != "" {
+			continue
+		}
 		if _, ok := newMembers[old.UserID]; ok {
 			continue
 		}
@@ -371,8 +384,12 @@ func (s *Service) buildPlan(ctx context.Context, state *State, submitted *[]Rule
 		}
 	}
 
+	managedDepts := sourceManagedDeptIDs(state)
 	removed := make([]Department, 0)
 	for _, old := range state.Departments {
+		if managedDepts[old.ID] {
+			continue
+		}
 		if !deptIDs[old.ID] {
 			removed = append(removed, old)
 		}
@@ -444,6 +461,47 @@ func applyRule(m *Member, rules []Rule) {
 	}
 }
 
+// mergeLegacyDepartments preserves departments owned by configured multi-source
+// sync sources when the legacy WeCom sync replaces the directory.
+func mergeLegacyDepartments(state *State, legacy []Department) []Department {
+	managed := sourceManagedDeptIDs(state)
+	legacyIDs := make(map[int]bool, len(legacy))
+	for _, d := range legacy {
+		legacyIDs[d.ID] = true
+	}
+	merged := make([]Department, 0, len(legacy)+len(state.Departments))
+	for _, d := range state.Departments {
+		if managed[d.ID] && !legacyIDs[d.ID] {
+			merged = append(merged, d)
+		}
+	}
+	merged = append(merged, legacy...)
+	sort.Slice(merged, func(i, j int) bool { return merged[i].ID < merged[j].ID })
+	return merged
+}
+
+// mergeLegacyMembers preserves members owned by multi-source sync sources
+// when the legacy WeCom sync replaces the legacy member set.
+func mergeLegacyMembers(state *State, legacy []Member) []Member {
+	merged := make([]Member, 0, len(legacy)+len(state.Members))
+	merged = append(merged, legacy...)
+	for _, m := range state.Members {
+		if m.SourceID != "" {
+			merged = append(merged, m)
+		}
+	}
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].DepartmentID != merged[j].DepartmentID {
+			return merged[i].DepartmentID < merged[j].DepartmentID
+		}
+		if merged[i].UserID != merged[j].UserID {
+			return merged[i].UserID < merged[j].UserID
+		}
+		return merged[i].SourceID < merged[j].SourceID
+	})
+	return merged
+}
+
 func cloneRules(rules []Rule) []Rule {
 	out := make([]Rule, 0, len(rules))
 	for _, r := range rules {
@@ -499,7 +557,8 @@ func humanNameFor(userID string) string {
 
 func memberEqual(a, b Member) bool {
 	if a.DepartmentID != b.DepartmentID || a.Name != b.Name || a.Position != b.Position ||
-		a.Leader != b.Leader || a.Active != b.Active || a.PermissionLevel != b.PermissionLevel {
+		a.Leader != b.Leader || a.Active != b.Active || a.PermissionLevel != b.PermissionLevel ||
+		a.SourceID != b.SourceID {
 		return false
 	}
 	if len(a.Teams) != len(b.Teams) || len(a.Workers) != len(b.Workers) {
@@ -528,6 +587,11 @@ func (s *Service) Resources(ctx context.Context) (*Resources, error) {
 		MCPServers:          []string{},
 		WeCom:               s.WeComEnabled(),
 		SyncIntervalSeconds: s.cfg.SyncInterval,
+	}
+	// Best-effort: the organization page also unlocks when any multi-source
+	// sync source exists, even without WeCom configured.
+	if state, err := s.cachedState(ctx); err == nil && state != nil {
+		out.SyncSources = len(state.SyncSources)
 	}
 	if s.client != nil {
 		var teams v1beta1.TeamList
