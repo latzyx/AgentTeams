@@ -45,7 +45,7 @@ API：`/api/v1/enterprise/solo-dev/*`
 - **P0-1 需求接入**：`POST /api/v1/enterprise/solo-dev/requirements` 接收 Dashboard 表单；`POST /api/v1/enterprise/solo-dev/intake` 接收 IM/同步来源文本（含 `source`、`from`、`text`）。自动提取标题、正文、标签、来源。
 - **P0-2 自动拆解**：按「分析 → 开发 → 回归 → 交付复盘」四步生成角色任务与验收项，并给出已沉淀技能的匹配结果（关键词/标签重叠打分）。
 - **P0-3 执行与自查自修**：`POST /requirements/{id}/step` 推进一个阶段，运行真实检查（必填验收项、示例工程文件与校验规则、技能包格式）；检查失败时自动执行受限修复并重试，最多 2 次，耗尽则进入 `needs_human` 并给出原因。
-- **P0-4 技能沉淀**：交付时生成 `SKILL.md` 并写入对象存储 `teams/<team>/skills/<skill-name>/SKILL.md`，使其进入现有团队技能目录；闭环状态里记录技能名、版本、路径、适用场景、步骤与坑点。
+- **P0-4 技能沉淀**：交付时生成 `SKILL.md` 并写入对象存储；`solo-dev-team` Team CR 存在时落团队技能层 `teams/<team>/skills/<skill-name>/SKILL.md`，否则落部署共享层 `agents/global/skills/<skill-name>/SKILL.md`，保证 `GET /api/v1/skills` 与技能中心立即可见、可分发；闭环状态里记录技能名、版本、路径、适用场景、步骤与坑点。
 - **P0-5 自我学习与复用**：`POST /requirements/{id}/feedback` 接收评分与评论；低分或纠正生成学习条目并把「经验教训」回写到技能 `SKILL.md`（版本递增）；新需求自动命中技能，交付后累加复用次数。
 - **P0-6 一键演示**：`POST /demo` 跑通两条同类需求（第一条沉淀技能，第二条命中复用），返回需求 ID、技能名、复用次数与学习条目。
 - **P0-7 UI**：侧栏新增「一人团队」，展示闭环流程图、需求列表与详情（计划/检查/自修/技能/反馈）、技能沉淀、自我学习、IM 接入演示与一键运行演示。
@@ -119,7 +119,7 @@ intake → planned → working → verifying → delivered → done
 
 - 假如主管在 Dashboard 提交一条需求，那么系统生成 4 个角色步骤、验收清单和技能匹配结果，`status=planned`。
 - 假如执行检查时发现示例工程缺少目标实现，那么系统执行受限自修并重试；成功则记录 `healed` 与修复内容，超过 2 次则 `status=needs_human` 并给出原因。
-- 假如需求交付，那么 `teams/<team>/skills/<name>/SKILL.md` 在对象存储中可读，`GET /api/v1/skills?team=<team>` 返回该技能。
+- 假如需求交付，那么对应技能层（团队存在时为 `teams/<team>/skills/<name>/SKILL.md`，否则为 `agents/global/skills/<name>/SKILL.md`）在对象存储中可读，`GET /api/v1/skills`（或 `?team=<team>`）返回该技能。
 - 假如主管提交 `rating<=3` 且带纠正的反馈，那么学习记录新增一条，技能 `SKILL.md` 增加「经验教训」段落且 `version` 递增。
 - 假如随后提交包含同一关键词的新需求，那么 `matchedSkills` 包含上一轮沉淀的技能，交付后 `reuseCount >= 1`。
 - 假如 IM Webhook 发送 `{"source":"im","from":"@user","text":"..."}`，那么生成一条 `source=im` 的需求。

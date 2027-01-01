@@ -1,10 +1,13 @@
 package server
 
 import (
+	"context"
 	"net/http"
 
+	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/audit"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/solodev"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // registerSoloDevRoutes mounts the one-person development team closed loop
@@ -19,6 +22,12 @@ func registerSoloDevRoutes(
 		store = &solodev.OSSStore{OSS: deps.OSS}
 	}
 	svc := solodev.NewService(store, solodev.DefaultTeam, audit.NewClient(deps.OSS))
+	if deps.Client != nil {
+		svc.TeamExists = func(ctx context.Context, name string) bool {
+			var team v1beta1.Team
+			return deps.Client.Get(ctx, client.ObjectKey{Namespace: deps.Namespace, Name: name}, &team) == nil
+		}
+	}
 	h := solodev.NewHandler(svc)
 	route := func(next http.HandlerFunc) http.Handler {
 		return enterpriseRoute(false, next)

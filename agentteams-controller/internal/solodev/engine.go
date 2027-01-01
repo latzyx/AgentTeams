@@ -18,10 +18,21 @@ import (
 var sprintf = fmt.Sprintf
 
 type Service struct {
-	Store Store
-	Team  string
-	Audit *audit.Client
-	Now   func() time.Time
+	Store     Store
+	Team      string
+	Audit     *audit.Client
+	Now       func() time.Time
+	TeamExists func(ctx context.Context, team string) bool
+}
+
+// skillPath resolves the real AgentTeams skill layer: the team scope when the
+// Team CR exists, otherwise the deployment-wide shared scope so the distilled
+// SKILL.md is immediately visible in GET /api/v1/skills and the Skill Center.
+func (s *Service) skillPath(ctx context.Context, team, name string) string {
+	if s.TeamExists != nil && s.TeamExists(ctx, team) {
+		return "teams/" + team + "/skills/" + name + "/SKILL.md"
+	}
+	return "agents/global/skills/" + name + "/SKILL.md"
 }
 
 func NewService(store Store, team string, auditClient *audit.Client) *Service {
@@ -595,7 +606,7 @@ func (s *Service) Step(ctx context.Context, id, actor string) (*Requirement, err
 			req.Status = StatusDelivered
 			req.Timeline = append(req.Timeline, Event{At: now, Actor: actor, Action: "delivered", Detail: "示例工程变更已交付，准备沉淀技能"})
 		case StatusDelivered:
-			s.distillSkill(state, req, now)
+			s.distillSkill(ctx, state, req, now)
 			for _, name := range req.MatchedSkills {
 				if sk := findSkill(state, name); sk != nil {
 					sk.ReuseCount++
@@ -634,14 +645,14 @@ func (s *Service) Run(ctx context.Context, id, actor string) (*Requirement, erro
 	return req, nil
 }
 
-func (s *Service) distillSkill(state *State, req *Requirement, now time.Time) {
+func (s *Service) distillSkill(ctx context.Context, state *State, req *Requirement, now time.Time) {
 	cat := classify(req.Title, req.Body, req.Tags)
 	sk := findSkill(state, cat.Name)
 	if sk == nil {
 		sk = &Skill{
 			Name:        cat.Name,
 			Version:     1,
-			Path:        "teams/" + state.Team + "/skills/" + cat.Name + "/SKILL.md",
+			Path:        s.skillPath(ctx, state.Team, cat.Name),
 			Description: fmt.Sprintf("处理「%s」类需求的标准流程，来自一人开发团队闭环沉淀。", cat.Tags[0]),
 			Tags:        cat.Tags,
 			Steps:       cat.Steps,
@@ -651,12 +662,20 @@ func (s *Service) distillSkill(state *State, req *Requirement, now time.Time) {
 		state.Skills = append(state.Skills, sk)
 	} else {
 		sk.UpdatedAt = now
+		sk.Path = s.skillPath(ctx, state.Team, sk.Name)
 	}
 	content := RenderSkill(state.Team, sk)
 	setWorkspaceFile(state, sk.Path, content)
 	if s.Store != nil {
-		_ = s.Store.WriteSkill(context.Background(), state.Team, sk.Name, content)
+		_ = s.Store.WriteSkill(ctx, s.writeScope(ctx, state.Team), sk.Name, content)
 	}
+}
+
+func (s *Service) writeScope(ctx context.Context, team string) string {
+	if s.TeamExists != nil && s.TeamExists(ctx, team) {
+		return team
+	}
+	return "global"
 }
 
 func RenderSkill(team string, sk *Skill) string {
@@ -714,9 +733,10 @@ func (s *Service) Feedback(ctx context.Context, id string, in FeedbackInput) (*L
 				sk.Lessons = append(sk.Lessons, summary)
 				sk.Version++
 				sk.UpdatedAt = now
+				sk.Path = s.skillPath(ctx, state.Team, sk.Name)
 				content := RenderSkill(state.Team, sk)
 				setWorkspaceFile(state, sk.Path, content)
-				_ = s.Store.WriteSkill(context.Background(), state.Team, sk.Name, content)
+				_ = s.Store.WriteSkill(ctx, s.writeScope(ctx, state.Team), sk.Name, content)
 			}
 		}
 		entry = s.addLearning(state, req, "feedback", in.Rating, summary, apply)

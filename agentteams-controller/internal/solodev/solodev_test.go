@@ -55,9 +55,9 @@ func TestClosedLoopDistillsSkillAndReusesWithLearning(t *testing.T) {
 	if skills[0].Name != "solo-form-validation" {
 		t.Fatalf("unexpected skill name %s", skills[0].Name)
 	}
-	content := getWorkspaceFile(mustState(t, svc), "teams/"+DefaultTeam+"/skills/"+skills[0].Name+"/SKILL.md")
+	content := getWorkspaceFile(mustState(t, svc), skills[0].Path)
 	if !strings.Contains(content, "name: solo-form-validation") {
-		t.Fatalf("skill content missing frontmatter: %s", content)
+		t.Fatalf("skill content missing frontmatter at %s: %s", skills[0].Path, content)
 	}
 
 	learn, err := svc.Feedback(ctx, first.ID, FeedbackInput{Rating: 2, Comment: "修正：错误提示要定位到字段", Actor: "admin"})
@@ -71,7 +71,7 @@ func TestClosedLoopDistillsSkillAndReusesWithLearning(t *testing.T) {
 	if skills[0].Version != 2 || len(skills[0].Lessons) != 1 {
 		t.Fatalf("expected skill v2 with lesson, got v%d lessons=%v", skills[0].Version, skills[0].Lessons)
 	}
-	content = getWorkspaceFile(mustState(t, svc), "teams/"+DefaultTeam+"/skills/"+skills[0].Name+"/SKILL.md")
+	content = getWorkspaceFile(mustState(t, svc), skills[0].Path)
 	if !strings.Contains(content, "经验教训") || !strings.Contains(content, "定位到字段") {
 		t.Fatalf("lesson not written back to SKILL.md: %s", content)
 	}

@@ -46,7 +46,7 @@ type Requirement struct {
 	CreatedAt     time.Time `json:"createdAt"`
 	UpdatedAt     time.Time `json:"updatedAt"`
 	SkillName     string    `json:"skillName,omitempty"`
-	MatchedSkills []string  `json:"matchedSkills,omitempty"`
+	MatchedSkills []string  `json:"matchedSkills"`
 	FeatureKey    string    `json:"featureKey,omitempty"`
 	HealAttempts  int       `json:"healAttempts"`
 	BlockReason   string    `json:"blockReason,omitempty"`

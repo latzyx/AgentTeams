@@ -157,19 +157,24 @@ func (s *MemoryStore) Save(_ context.Context, state *State) error {
 	return nil
 }
 
-func (s *OSSStore) WriteSkill(ctx context.Context, team, name, content string) error {
+// WriteSkill writes a distilled SKILL.md to either the team skill layer
+// (scope=<team>) or the deployment-wide shared layer (scope="global").
+func (s *OSSStore) WriteSkill(ctx context.Context, scope, name, content string) error {
 	if err := validateSkillName(name); err != nil {
 		return err
 	}
 	if s.OSS == nil {
 		return nil
 	}
-	key := "teams/" + team + "/skills/" + name + "/SKILL.md"
+	key := "agents/global/skills/" + name + "/SKILL.md"
+	if scope != "" && scope != "global" {
+		key = "teams/" + scope + "/skills/" + name + "/SKILL.md"
+	}
 	return s.OSS.PutObject(ctx, key, []byte(content))
 }
 
 // WriteSkill is a no-op for MemoryStore: skill content is stored inside the
 // state document by the engine (see setWorkspaceFile in distillSkill).
-func (s *MemoryStore) WriteSkill(ctx context.Context, team, name, content string) error {
+func (s *MemoryStore) WriteSkill(ctx context.Context, scope, name, content string) error {
 	return validateSkillName(name)
 }
