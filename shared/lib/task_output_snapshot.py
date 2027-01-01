@@ -11,6 +11,11 @@ import uuid
 LIMIT = 512 * 1024
 MAX_FILES = 64
 NAME = re.compile(r'[^./\\\x00-\x1f][^/\\\x00-\x1f]*\.(?:md|txt|csv|tsv|html|rst)', re.I)
+if os.name != 'posix':
+    raise ImportError(
+        'task_output_snapshot requires a POSIX platform (dir_fd / O_DIRECTORY);'
+        f' unsupported on {os.name}'
+    )
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 

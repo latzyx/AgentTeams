@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,39 @@ import (
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss/ossfake"
 )
+
+// pythonInterpreter resolves a verified Python interpreter for the native
+// bridge tests. On Windows, `python3` often resolves to a .bat shim whose
+// CreateProcess→cmd.exe handling mangles multi-line arguments; tests avoid
+// that by running script FILES (not inline -c code) and by probing the
+// interpreter before use. Skipping keeps Linux/macOS behavior unchanged.
+func pythonInterpreter(t *testing.T) string {
+	t.Helper()
+	for _, name := range []string{"python3", "python", "py"} {
+		p, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		out, err := exec.Command(p, "-c", "print('probe')").CombinedOutput()
+		if err == nil && strings.TrimSpace(string(out)) == "probe" {
+			return p
+		}
+	}
+	t.Skip("Python native bridge unavailable")
+	return ""
+}
+
+// writePythonScenario materialises the test scenario as a script file so
+// multi-line Python never travels through a command-line argument (Windows
+// .bat shims mangle it silently).
+func writePythonScenario(t *testing.T, script string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "scenario.py")
+	if err := os.WriteFile(path, []byte(script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
 
 type hookReads struct {
 	*mcLikeOSS
@@ -37,10 +71,7 @@ func (s *hookReads) GetObject(ctx context.Context, key string) ([]byte, error) {
 // The real Python Recovery client crosses the real Go execution API. Only the
 // object storage backend and mc upload transport use isolated test fixtures.
 func runNativeRecovery(t *testing.T, body string) (*ossfake.Memory, *hookReads) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("Python native bridge unavailable")
-	}
+	python := pythonInterpreter(t)
 	store := ossfake.NewMemory()
 	project := newTaskTestHandler(t, store, teamWithRoster("alpha-team"))
 	putTask(store, taskMetaKey, taskMeta(map[string]any{"assigned_to": "alpha-dev", "status": "in_progress", "task_kind": "execution", "project_id": "", "spec": "Continue the assigned work", "execution": map[string]any{"generation": 1, "instance_id": "instance", "process_id": "process", "state": "active"}}))
@@ -90,7 +121,7 @@ def save(command,**kwargs):
  req=urllib.request.Request(os.environ['AGENTTEAMS_CONTROLLER_URL']+'/fixture-artifact',data=kwargs['input'],headers={'X-Fixture-Key':key},method='POST')
  with urllib.request.urlopen(req) as response: assert response.status==200
 ` + body
-	command := exec.Command(python, "-c", script, library)
+	command := exec.Command(python, writePythonScenario(t, script), library)
 	command.Env = append(os.Environ(), "AGENTTEAMS_PROCESS_ID=process", "AGENTTEAMS_CONTROLLER_URL="+server.URL, "AGENTTEAMS_AUTH_TOKEN_FILE="+token, "AGENTTEAMS_STORAGE_PREFIX=storage", "TEAMHARNESS_RUNTIME_CONFIG="+filepath.Join(t.TempDir(), "runtime.yaml"))
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("Python/Go journal boundary: %v\n%s", err, output)
@@ -99,6 +130,14 @@ def save(command,**kwargs):
 }
 
 func TestNativeToolCheckpointIO(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		// The scenario's finish_tools path loads task_output_snapshot,
+		// which needs POSIX dir_fd semantics (platform guard raises a
+		// clear ImportError elsewhere). Linux CI owns this coverage; the
+		// Go journal boundary itself stays exercised on this platform by
+		// TestNativeMessagePythonReturnRecovery.
+		t.Skipf("task_output_snapshot needs POSIX; skipping on %s", runtime.GOOS)
+	}
 	// Model the Codex PreToolUse / PostToolUse RPC sequence. After the first
 	// tool, the next pre-hook also checks the previous operation's state.
 	_, counts := runNativeRecovery(t, `
@@ -120,6 +159,9 @@ with patch('task_recovery.subprocess.run',side_effect=save):
 }
 
 func TestNativeRecoveryPythonJournalRoundTrip(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skipf("task_output_snapshot needs POSIX; skipping on %s", runtime.GOOS)
+	}
 	store, _ := runNativeRecovery(t, `op=r.begin_tools(i,[dict(id='call',name='exec',arguments=dict(command='own synthetic command'))])
 assert r.current('t1','alpha-team')['execution']['state']=='needs_verification'
 try:
@@ -170,21 +212,28 @@ checkpoint=recovered['task']['execution']['checkpoint']
 assert checkpoint['operation']['state']=='verified'
 assert checkpoint['completed_steps'].count(op)==1
 `)
-	data, _ := store.GetObject(t.Context(), taskMetaKey)
+	data, err := store.GetObject(t.Context(), taskMetaKey)
+	if err != nil {
+		t.Fatalf("task meta missing after python scenario: %v", err)
+	}
 	var task map[string]json.RawMessage
-	_ = json.Unmarshal(data, &task)
+	if err := json.Unmarshal(data, &task); err != nil {
+		t.Fatalf("task meta unreadable: %v", err)
+	}
+	if task["execution"] == nil {
+		t.Fatalf("task meta carries no execution record: %s", string(data))
+	}
 	var execution taskExecution
-	_ = json.Unmarshal(task["execution"], &execution)
+	if err := json.Unmarshal(task["execution"], &execution); err != nil {
+		t.Fatalf("execution record unreadable: %v", err)
+	}
 	if execution.State != "active" || execution.Checkpoint.Operation.State != "verified" {
 		t.Fatalf("unfinished checkpoint: %+v", execution)
 	}
 }
 
 func TestNativeMessagePythonReturnRecovery(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("Python native bridge unavailable")
-	}
+	python := pythonInterpreter(t)
 	f := newMatrixExecutionFixture(t, nil)
 	caller := &authpkg.CallerIdentity{Role: authpkg.RoleWorker, Username: "alice"}
 	mux := http.NewServeMux()
@@ -231,7 +280,7 @@ assert recovered['recovery']=='resume'
 assert recovered['execution']['checkpoint']['operation']['state']=='verified'
 assert recovered['execution']['checkpoint']['completed_steps'].count(op)==1
 `
-	command := exec.Command(python, "-c", script, library, f.key)
+	command := exec.Command(python, writePythonScenario(t, script), library, f.key)
 	command.Env = append(os.Environ(), "AGENTTEAMS_PROCESS_ID="+f.start.ProcessID, "AGENTTEAMS_CONTROLLER_URL="+server.URL, "AGENTTEAMS_AUTH_TOKEN_FILE="+token, "AGENTTEAMS_STORAGE_PREFIX=storage", "TEAMHARNESS_RUNTIME_CONFIG="+filepath.Join(t.TempDir(), "runtime.yaml"))
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("Python/Go message return recovery: %v\n%s", err, output)
