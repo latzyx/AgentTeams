@@ -320,3 +320,40 @@ type HarnessAdapter interface {
 | `AGENTTEAMS_SOLODEV_EXEC` | 不变 | `embedded` / `git-sandbox` / `off`（harness 仅在 `git-sandbox` 下生效） |
 
 状态文档：需求级 `session` 新增可选 `processId` / `generation`（向后兼容）。测试：exec 层 fake 适配器全生命周期（启动变量对齐、委派、健康、恢复代次、交付合回不变、卸载回退、启动失败不静默）、Core 零适配器钉住；引擎级委派流程（单步到 verifying、时间线证据、确定性 marker 不落盘、交付合回）与失败/回执未通过转 needs_human。
+
+## 13. 技能精炼实验（Harness² S2，g-agentteams#474 实现）
+
+以真实需求池为任务流精炼项目技能（评估报告见 docs/design/harness2-evaluation.zh-CN.md §4 S2）。一个实验跑一次 Propose–Probe–Compose 对比：同一需求经真实闭环跑两遍——base 探针（不带编辑）与 edit 探针（候选技能编辑生效）——证据取闭环自身交付判定（状态 / 自修轮次 / 合并结果 / 回归检查），无需标准答案；采纳永远走人工审核（守护规则 2）。
+
+### 13.1 数据与状态
+
+- 状态文档新增 `refine` 数组（`RefineExperiment`：id / skillName / baseRequirementId / probeBaseId / probeEditId / status / edit / evidence / review），旧文档完全兼容（`ensure()` 初始化）。
+- 需求新增可选 `refineId` / `refineRole`（`probe-base` | `probe-edit`）；探针是真实闭环需求（`source: refine`），复用基线需求的 FeatureKey，可在需求池直接查看。
+- 实验状态机：`proposed → probing → awaiting_review → adopted | rejected`（探针执行异常 → `failed`）；每项目文档上限 50 个实验。
+- 技能新增可选 `cue` 字段（Harness² 式适用线索），SKILL.md 渲染「适用线索（cue）」小节。
+
+### 13.2 行为契约
+
+1. **Start**：`POST /solo-dev/refine` `{requirementId, skillName?}`——基线必须是已有结果（done / needs_human）的非探针需求；探针需求不能作为新基线。配置了 `AGENTTEAMS_SOLODEV_REFINE_ADAPTER=<已注册提案器>` 时自动征求候选编辑；未配置（默认）等待人工提案。
+2. **Propose**：`POST /solo-dev/refine/{id}/proposal` `{lesson, skillName?, cue?, description?, confidence?}`——lesson 必填（≤500 字），skillName 缺省取实验目标技能。提案器是可插拔接口 `solodev.RegisterRefineProposer`（Core 自带数量恒为零，实现放独立仓库）。
+3. **Probe**：`POST /solo-dev/refine/{id}/probe`——创建探针对并经真实闭环 `Run` 执行；layer 模式下候选 SKILL.md 注入 edit 探针工作区 `skills/<name>/SKILL.md`（base 探针不注入），嵌入式模式如实记录「无执行工作区，候选仅随实验记录」。证据对比结论 improved / equal / worse + 诚实性注记（确定性执行器不消费技能内容，真实行为对比需 harness 模式 §12.5）。
+4. **Review**：`POST /solo-dev/refine/{id}/review` `{approve, comment?}`——采纳时 lesson 带出处（实验 ID + 对比结论）追加进技能、cue/description 更新、版本 +1、SKILL.md 重渲染并写入技能层（与反馈回写同路径）；驳回则实验归档，技能不动。
+5. 全部状态变更有审计事件（refine-start / refine-proposal / refine-probe / refine-evaluate / refine-review）与基线需求时间线记录。
+
+### 13.3 API
+
+| 路由（默认项目） | 说明 | 权限 |
+|---|---|---|
+| `POST /api/v1/enterprise/solo-dev/refine` | 创建实验 | 管理员 |
+| `GET /api/v1/enterprise/solo-dev/refine` | 实验列表（新→旧） | 登录 |
+| `GET /api/v1/enterprise/solo-dev/refine/{id}` | 实验详情（含 evidence） | 登录 |
+| `POST …/refine/{id}/proposal` | 提交候选编辑 | 管理员 |
+| `POST …/refine/{id}/probe` | 执行探针对并记录证据 | 管理员 |
+| `POST …/refine/{id}/review` | 人工审核（采纳/驳回） | 管理员 |
+
+按项目寻址与第 11 节一致：`/projects/{project}/refine…` 或 `?project=<name>`；实验按项目状态文档隔离。
+
+### 13.4 测试覆盖
+
+- 引擎级（internal/solodev/refine_test.go）：嵌入式全生命周期采纳（lesson 出处 / cue / 版本 / SKILL.md 重渲染）、驳回不动技能、采纳补建缺失技能、校验（404 / 409 / 400）、对比结论表驱动、提案器注册表 + 自动提案 + 失败响亮可兜底、layer 模式候选注入 edit 探针工作区而 base 不注入。
+- 路由级（internal/server/solodev_refine_routes_test.go）：真实 mux + 鉴权链端到端（默认项目全流程、权限门、404 契约、项目隔离）。

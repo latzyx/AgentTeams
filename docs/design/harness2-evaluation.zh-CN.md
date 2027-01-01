@@ -52,17 +52,17 @@ harness 定义为「让模型成为 agent 的外围系统」；harnessing 即优
 
 收益：技能可检索、可回放、可审。落点：`internal/solodev/engine.go` 蒸馏步骤 + 设计文档第 10 节（技能沉淀）。
 
-### S2 基于真实需求流的离线 harness 精炼任务（中）
+### S2 基于真实需求流的离线 harness 精炼任务（已实现，g-agentteams#474）
 
-新增一个可开关的批处理任务（不是常驻运行时）：以某项目需求池为任务流，按 Propose–Probe–Compose 精炼该项目的 worker skills/prompt：
+**实现状态：已落地并推送**（设计契约见 solo-dev-team.zh-CN.md §13）。以某项目需求池为任务流，按 Propose–Probe–Compose 精炼项目技能：
 
-1. 取一条历史/新需求作为任务；
-2. base：当前 SKILL.md/prompt 直接执行（走现有 `exec.Layer` 沙箱会话）；
-3. probe：提出候选编辑（如给 SKILL.md 增加一节），同需求再执行；
-4. 判定证据来自**闭环自带的交付判定**（确定性检查通过/合并成功/自修轮次下降），无需标准答案；
-5. 采纳的变更经 **needs_human 人工审核**（guardrail 2）后蒸馏进 SKILL.md。
+1. 取一条已有结果的需求作为基线任务；
+2. 探针对：同一需求经真实闭环跑两遍——base 探针（不带编辑）与 edit 探针（候选技能编辑生效，layer 模式下注入工作区 `skills/<name>/SKILL.md`）——同一条件下的 A/B 对比，而非拿历史首跑摩擦当基线；
+3. 判定证据来自**闭环自带的交付判定**（状态 / 自修轮次 / 合并结果 / 回归检查），无需标准答案；证据附诚实性注记：确定性执行器不消费技能内容，真实行为对比需 harness 模式（§12.5）；
+4. 采纳经 **人工审核**（guardrail 2）：lesson 带出处（实验 ID + 对比结论）追加进技能、cue/description 更新、SKILL.md 重渲染；
+5. 提案器可插拔（`RegisterRefineProposer`，Core 自带数量恒为零），未配置时走人工提案 API 兜底；全部转 needs_human/审计 loud 记录。
 
-成本控制：从 k=1 起步（R=4 次执行/任务），按项目技能数限流。风险：执行次数与模型成本线性增长，需接入用量预算（`maxTokens`/额度底座）。
+每实验 = 2 次闭环执行（embedded 免模型费用；harness 模式即 R≈2×k）。
 
 ### S3 直接集成 harness2 本体（大，可选，P3）
 

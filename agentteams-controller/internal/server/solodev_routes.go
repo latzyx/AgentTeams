@@ -61,6 +61,16 @@ func registerSoloDevRoutes(
 	}
 	svc := solodev.NewService(store, solodev.DefaultTeam, audit.NewClient(deps.OSS))
 	svc.Exec = execLayer
+	// Skill-refinement auto-proposer (design doc §13): Core ships none —
+	// an unset or unregistered AGENTTEAMS_SOLODEV_REFINE_ADAPTER keeps
+	// proposals manual through the refine API.
+	if name := os.Getenv(solodev.EnvRefineAdapter); name != "" {
+		if refiner := solodev.RefineProposerByName(name); refiner != nil {
+			svc.Refiner = refiner
+		} else {
+			log.Printf("[solo-dev] refine proposer %q not registered; proposals stay manual", name)
+		}
+	}
 	if deps.Client != nil {
 		svc.TeamExists = func(ctx context.Context, name string) bool {
 			var team v1beta1.Team
@@ -90,6 +100,14 @@ func registerSoloDevRoutes(
 	// Repository binding of the default project (execution layer §12).
 	mux.Handle("POST /api/v1/enterprise/solo-dev/binding", route(h.BindProject))
 	mux.Handle("GET /api/v1/enterprise/solo-dev/binding", route(h.Binding))
+	// Skill refinement (§13): experiment lifecycle over the requirement
+	// pool. Reads need login; start/proposal/probe/review are admin-only.
+	mux.Handle("POST /api/v1/enterprise/solo-dev/refine", route(h.RefineStart))
+	mux.Handle("GET /api/v1/enterprise/solo-dev/refine", route(h.RefineList))
+	mux.Handle("GET /api/v1/enterprise/solo-dev/refine/{id}", route(h.RefineGet))
+	mux.Handle("POST /api/v1/enterprise/solo-dev/refine/{id}/proposal", route(h.RefineProposal))
+	mux.Handle("POST /api/v1/enterprise/solo-dev/refine/{id}/probe", route(h.RefineProbe))
+	mux.Handle("POST /api/v1/enterprise/solo-dev/refine/{id}/review", route(h.RefineReview))
 
 	// Per-project routes: same surface scoped to {project} (each project
 	// keeps its own state document, requirement pool and skill layer).
@@ -111,4 +129,10 @@ func registerSoloDevRoutes(
 	g("POST", "/demo", h.Demo)
 	g("POST", "/binding", h.BindProject)
 	g("GET", "/binding", h.Binding)
+	g("POST", "/refine", h.RefineStart)
+	g("GET", "/refine", h.RefineList)
+	g("GET", "/refine/{id}", h.RefineGet)
+	g("POST", "/refine/{id}/proposal", h.RefineProposal)
+	g("POST", "/refine/{id}/probe", h.RefineProbe)
+	g("POST", "/refine/{id}/review", h.RefineReview)
 }

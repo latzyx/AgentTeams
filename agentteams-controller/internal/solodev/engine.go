@@ -31,6 +31,9 @@ type Service struct {
 	// Exec is the pluggable execution layer (branch + sandbox, §12 of the
 	// design doc). nil or disabled = embedded in-document workspace.
 	Exec      exec.Layer
+	// Refiner is the optional skill-refinement auto-proposer (§13, env
+	// AGENTTEAMS_SOLODEV_REFINE_ADAPTER). nil keeps proposals manual.
+	Refiner   RefineProposer
 	Audit     *audit.Client
 	Now       func() time.Time
 	TeamExists func(ctx context.Context, team string) bool
@@ -1007,6 +1010,9 @@ func RenderSkill(team string, sk *Skill) string {
 		sk.Name, sk.Description, sk.Version, strings.Join(sk.Tags, ", "))
 	b.WriteString("# " + sk.Name + "\n\n")
 	b.WriteString("## 适用场景\n\n" + sk.Description + "\n\n")
+	if sk.Cue != "" {
+		b.WriteString("**适用线索（cue）**：" + sk.Cue + "\n\n")
+	}
 	b.WriteString("## 执行步骤\n\n")
 	for i, step := range sk.Steps {
 		fmt.Fprintf(&b, "%d. %s\n", i+1, step)

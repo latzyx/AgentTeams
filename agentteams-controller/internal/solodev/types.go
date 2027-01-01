@@ -35,6 +35,9 @@ type State struct {
 	Skills       []*Skill       `json:"skills"`
 	Learning     []*Learning    `json:"learning"`
 	Workspace    []*WorkspaceFile `json:"workspace"`
+	// Refine holds the skill-refinement experiments of this project
+	// (design doc §13). Absent on legacy documents; ensure() initializes.
+	Refine []*RefineExperiment `json:"refine,omitempty"`
 }
 
 // Requirement is one intake item and its full closed-loop record.
@@ -42,7 +45,7 @@ type Requirement struct {
 	ID            string    `json:"id"`
 	Title         string    `json:"title"`
 	Body          string    `json:"body"`
-	Source        string    `json:"source"` // dashboard | im | demo
+	Source        string    `json:"source"` // dashboard | im | demo | refine
 	From          string    `json:"from,omitempty"`
 	Tags          []string  `json:"tags"`
 	Priority      string    `json:"priority"`
@@ -57,6 +60,11 @@ type Requirement struct {
 	// Session is the live execution-layer session of this requirement
 	// (branch + sandbox). Absent = the embedded document workspace.
 	Session       *ExecSession `json:"session,omitempty"`
+	// RefineID / RefineRole link a requirement to a skill-refinement
+	// experiment (design doc §13). Role is "base" | "probe-base" |
+	// "probe-edit"; absent = a normal closed-loop requirement.
+	RefineID      string    `json:"refineId,omitempty"`
+	RefineRole    string    `json:"refineRole,omitempty"`
 	Plan          []PlanStep `json:"plan"`
 	Runs          []Run     `json:"runs"`
 	Timeline      []Event   `json:"timeline"`
@@ -98,6 +106,9 @@ type Skill struct {
 	Version     int       `json:"version"`
 	Path        string    `json:"path"`
 	Description string    `json:"description"`
+	// Cue is the Harness²-style applicability cue (design doc §13): when
+	// this skill applies. Empty = the description carries it.
+	Cue         string    `json:"cue,omitempty"`
 	Tags        []string  `json:"tags"`
 	Steps       []string  `json:"steps"`
 	Lessons     []string  `json:"lessons"`
@@ -241,6 +252,9 @@ func (s *State) ensure() {
 	}
 	if s.Workspace == nil {
 		s.Workspace = []*WorkspaceFile{}
+	}
+	if s.Refine == nil {
+		s.Refine = []*RefineExperiment{}
 	}
 	for _, r := range s.Requirements {
 		if r.Tags == nil {
