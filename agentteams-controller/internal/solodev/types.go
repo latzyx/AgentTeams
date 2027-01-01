@@ -15,6 +15,7 @@ const (
 	StatusNeedsHuman  = "needs_human"
 	DefaultTeam       = "solo-dev-team"
 	StateKey          = "enterprise/solo-dev.json"
+	ProjectsRoot      = "enterprise/solo-dev/"
 	MaxHealAttempts   = 2
 	MaxStateDocSize   = 8 << 20
 	StateLoadRetries  = 5
@@ -152,14 +153,37 @@ type TimelineEntry struct {
 }
 
 func newState() *State {
+	return newStateFor("")
+}
+
+// newStateFor builds the initial document for a solo-dev project. The empty
+// project is the legacy single-project document and keeps DefaultTeam; a
+// named project uses its own name as the skill-layer team so distillation
+// lands in teams/<project>/skills/… when the Team CR exists.
+func newStateFor(project string) *State {
+	team := DefaultTeam
+	if project != "" {
+		team = project
+	}
 	return &State{
 		Version:      1,
-		Team:         DefaultTeam,
+		Team:         team,
 		Requirements: []*Requirement{},
 		Skills:       []*Skill{},
 		Learning:     []*Learning{},
 		Workspace:    []*WorkspaceFile{},
 	}
+}
+
+// StateKeyFor resolves the persisted document of a solo-dev project. The
+// empty project maps to the legacy enterprise/solo-dev.json document; named
+// projects get one document each under enterprise/solo-dev/ so concurrent
+// conditional writes and 409 conflicts stay scoped per project.
+func StateKeyFor(project string) string {
+	if project == "" {
+		return StateKey
+	}
+	return ProjectsRoot + project + ".json"
 }
 
 func (s *State) ensure() {

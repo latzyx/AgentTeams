@@ -76,7 +76,7 @@ intake → planned → working → verifying → delivered → done
                                                   ↘ needs_human (retries exhausted)
 ```
 
-状态文档持久化在 `enterprise/solo-dev.json`（ETag 条件写，冲突 409，无对象存储时回退内存）：
+状态文档持久化在对象存储（ETag 条件写，冲突 409，无对象存储时回退内存）。默认项目沿用 `enterprise/solo-dev.json`；命名项目各自一份文档 `enterprise/solo-dev/<project>.json`，条件写与 409 冲突按项目文档隔离（见第 11 节）：
 
 ```json
 {
@@ -135,3 +135,51 @@ intake → planned → working → verifying → delivered → done
 ## 10. 待定问题
 
 - 是否把 P1「直接向 Matrix 团队房间下派任务」作为下一期默认行为？（由 lazy-zyx 拍板；当前先保留闭环编排与真实技能沉淀。）
+
+## 11. 多项目支持（g-agentteams#409 选型 A：多项目改造，g-agentteams#412 实现）
+
+一人团队闭环支持多个项目并存，需求池、运行状态、学习记录、技能与示例工程全部按项目隔离。出处：lazy-zyx 在 g-agentteams#409 的选择：「一人团队多项目支持怎么做：A：多项目改造」。
+
+### 11.1 数据布局
+
+| 对象 | 默认项目（兼容存量） | 命名项目 |
+|---|---|---|
+| 状态文档 | `enterprise/solo-dev.json`（不变） | `enterprise/solo-dev/<project>.json` |
+| 需求池 / 学习记录 / 工作区 | 各自独立，互不可见 | 各自独立，互不可见 |
+| 文档内 `team` 字段 | `solo-dev-team`（不变） | 项目名本身 |
+| 技能沉淀层 | 既有规则不变 | Team CR `<project>` 存在时 `teams/<project>/skills/<name>/SKILL.md`；不存在时共享层 `agents/global/skills/<name>/SKILL.md`（沿用 `TeamExists` 检查） |
+
+- 项目名规则：`^[a-z][a-z0-9-]{2,63}$`（3-64 位小写字母、数字、连字符，字母开头），不合法返回 400。
+- 项目文档在首次写入时创建；`GET projects` 通过枚举 `enterprise/solo-dev/` 前缀得出已存在的项目。
+- 默认项目不在列表中单独出现，由前端固定渲染为「默认」项。
+- 保留条件写 + 冲突 409：每份项目文档独立做 If-Match / If-None-Match，一个项目的并发冲突不影响其他项目；引擎重试耗尽仍按守护规则 3 报错而非静默成功。
+
+### 11.2 API 契约
+
+两种按项目寻址方式（可混用，路径优先）：
+
+1. **路径式**：`/api/v1/enterprise/solo-dev/projects/{project}/…`，与旧路由一一对应（overview / requirements / requirements/{id} / step / run / feedback / intake / skills / learning / workspace / demo）。
+2. **查询参数式**：旧路径 + `?project=<name>`，例如 `POST /api/v1/enterprise/solo-dev/requirements?project=web`。
+3. 不带项目参数（两种形式皆可）= 默认项目，存量调用完全兼容。
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /api/v1/enterprise/solo-dev/projects` | 项目列表：`{"projects":[{"name":"web","team":"web"},…],"defaultTeam":"solo-dev-team"}`（只列已有文档的项目，按名称排序；`team` 即该项目技能沉淀的目标团队） |
+| `GET /api/v1/enterprise/solo-dev/projects/{project}/overview` | 该项目汇总（`team` 字段 = 项目名） |
+| `POST /api/v1/enterprise/solo-dev/projects/{project}/requirements` | 向该项目提交需求并自动拆解 |
+| 其余 `{project}` 路由 | 与第 7 节表格逐一同构（把 `solo-dev/` 换成 `solo-dev/projects/{project}/`） |
+
+权限：与既有链路一致——enterprise 统一认证，读取需登录，写入（含所有 `{project}` 路由）要求 L1 管理员，审计事件 `targetTeam` 记录项目名。跨项目访问不存在的需求 ID 返回 404，不泄露存在性。
+
+### 11.3 前端对接说明（Dashboard 项目切换器）
+
+1. 页面加载时先 `GET /api/v1/enterprise/solo-dev/projects`，渲染「默认」+ 返回的 `projects`；切换器当前值用一个额外状态保存，默认值为「默认」。
+2. 请求时按当前选择拼 URL：选「默认」→ 走旧路径（不带参数）；选命名项目 → 推荐 `/projects/<name>/…` 路径式（也可用 `?project=<name>`）。所有列表/详情/操作接口都遵循同一规则，切换项目后整页数据（overview、requirements、skills、learning、workspace）一起刷新。
+3. 新建项目入口：无需专门接口，管理员向 `POST /projects/<name>/requirements`（或 `?project=<name>`）提交首条需求即自动建立该项目；名称不合法直接 400，提示规则同上。
+4. 409 处理不变：提示「状态已被并发修改，请刷新后重试」，刷新当前项目数据即可。
+5. 技能中心联动：项目技能沉淀目标团队 = 返回的 `team` 字段；`GET /api/v1/skills?team=<team>` 可查该项目技能包。
+
+### 11.4 测试覆盖
+
+- `internal/solodev/multiproject_test.go`：项目隔离（需求/技能/学习/overview 互不可见）、并发创建不丢更新（逐文档 CAS + 有界重试）、重试耗尽报错（守护规则 3）、技能层随 Team CR 存在性切换、存量默认文档兼容（键与 `team` 字段不变）、文档键布局契约。
+- `internal/server/solodev_routes_test.go`：真实 mux + 鉴权链端到端——旧路由兼容、`?project=` 与路径式、项目列表、非法项目名 400、跨项目 404、项目内 demo 闭环、写操作限管理员。

@@ -32,6 +32,10 @@ func registerSoloDevRoutes(
 	route := func(next http.HandlerFunc) http.Handler {
 		return enterpriseRoute(false, next)
 	}
+	// Legacy single-project routes: no project parameter maps to the
+	// default project (enterprise/solo-dev.json). They stay fully
+	// compatible for existing dashboard and IM callers.
+	mux.Handle("GET /api/v1/enterprise/solo-dev/projects", route(h.Projects))
 	mux.Handle("GET /api/v1/enterprise/solo-dev/overview", route(h.Overview))
 	mux.Handle("GET /api/v1/enterprise/solo-dev/requirements", route(h.Requirements))
 	mux.Handle("POST /api/v1/enterprise/solo-dev/requirements", route(h.CreateRequirement))
@@ -44,4 +48,23 @@ func registerSoloDevRoutes(
 	mux.Handle("GET /api/v1/enterprise/solo-dev/learning", route(h.Learning))
 	mux.Handle("GET /api/v1/enterprise/solo-dev/workspace", route(h.Workspace))
 	mux.Handle("POST /api/v1/enterprise/solo-dev/demo", route(h.Demo))
+
+	// Per-project routes: same surface scoped to {project} (each project
+	// keeps its own state document, requirement pool and skill layer).
+	// Every route also accepts ?project=<name> on the legacy paths.
+	g := func(method, pattern string, next http.HandlerFunc) {
+		mux.Handle(method+" /api/v1/enterprise/solo-dev/projects/{project}"+pattern, route(next))
+	}
+	g("GET", "/overview", h.Overview)
+	g("GET", "/requirements", h.Requirements)
+	g("POST", "/requirements", h.CreateRequirement)
+	g("POST", "/intake", h.Intake)
+	g("GET", "/requirements/{id}", h.Requirement)
+	g("POST", "/requirements/{id}/step", h.Step)
+	g("POST", "/requirements/{id}/run", h.Run)
+	g("POST", "/requirements/{id}/feedback", h.Feedback)
+	g("GET", "/skills", h.Skills)
+	g("GET", "/learning", h.Learning)
+	g("GET", "/workspace", h.Workspace)
+	g("POST", "/demo", h.Demo)
 }

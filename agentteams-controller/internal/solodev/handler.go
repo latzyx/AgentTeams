@@ -17,6 +17,29 @@ type Handler struct {
 
 func NewHandler(svc *Service) *Handler { return &Handler{Service: svc} }
 
+// projectFromRequest resolves the solo-dev project for a request: the
+// {project} path value when the route carries one, otherwise the
+// ?project= query parameter, otherwise the empty legacy default project.
+func projectFromRequest(r *http.Request) string {
+	if p := r.PathValue("project"); p != "" {
+		return p
+	}
+	return strings.TrimSpace(r.URL.Query().Get("project"))
+}
+
+// scope returns the service view bound to the request's project. An
+// invalid project name is a 400.
+func (h *Handler) scope(r *http.Request) (*Service, error) {
+	p := projectFromRequest(r)
+	if p == "" {
+		return h.Service, nil
+	}
+	if err := ValidateProject(p); err != nil {
+		return nil, err
+	}
+	return h.Service.For(p), nil
+}
+
 func writeErr(w http.ResponseWriter, err error) {
 	var ae *apiError
 	if errors.As(err, &ae) {
@@ -66,12 +89,36 @@ func actorOf(caller *authpkg.CallerIdentity) string {
 	return string(caller.Role)
 }
 
+// Projects lists named solo-dev projects that already have a persisted
+// state document. The legacy default project is implicit and always rendered
+// first by clients; it is addressed by omitting the project parameter.
+func (h *Handler) Projects(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.caller(r, false); !ok {
+		httputil.WriteError(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	out, err := h.Service.Projects(r.Context())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"projects":    out,
+		"defaultTeam": h.Service.stateTeam(),
+	})
+}
+
 func (h *Handler) Overview(w http.ResponseWriter, r *http.Request) {
 	if _, ok := h.caller(r, false); !ok {
 		httputil.WriteError(w, http.StatusUnauthorized, "请先登录")
 		return
 	}
-	out, err := h.Service.Overview(r.Context())
+	svc, err := h.scope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out, err := svc.Overview(r.Context())
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -84,7 +131,12 @@ func (h *Handler) Requirements(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusUnauthorized, "请先登录")
 		return
 	}
-	out, err := h.Service.Requirements(r.Context())
+	svc, err := h.scope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out, err := svc.Requirements(r.Context())
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -97,7 +149,12 @@ func (h *Handler) Requirement(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusUnauthorized, "请先登录")
 		return
 	}
-	out, err := h.Service.Requirement(r.Context(), r.PathValue("id"))
+	svc, err := h.scope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out, err := svc.Requirement(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -111,12 +168,17 @@ func (h *Handler) CreateRequirement(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusForbidden, "需要管理员权限")
 		return
 	}
+	svc, err := h.scope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	var in RequirementInput
 	if err := decodeBody(r, &in); err != nil {
 		writeErr(w, err)
 		return
 	}
-	out, err := h.Service.CreateRequirement(r.Context(), in, actorOf(caller))
+	out, err := svc.CreateRequirement(r.Context(), in, actorOf(caller))
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -128,6 +190,11 @@ func (h *Handler) Intake(w http.ResponseWriter, r *http.Request) {
 	caller, ok := h.caller(r, true)
 	if !ok {
 		httputil.WriteError(w, http.StatusForbidden, "需要管理员权限")
+		return
+	}
+	svc, err := h.scope(r)
+	if err != nil {
+		writeErr(w, err)
 		return
 	}
 	var in RequirementInput
@@ -142,7 +209,7 @@ func (h *Handler) Intake(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errorf(400, "IM 文本内容不能为空"))
 		return
 	}
-	out, err := h.Service.CreateRequirement(r.Context(), in, actorOf(caller))
+	out, err := svc.CreateRequirement(r.Context(), in, actorOf(caller))
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -156,7 +223,12 @@ func (h *Handler) Step(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusForbidden, "需要管理员权限")
 		return
 	}
-	out, err := h.Service.Step(r.Context(), r.PathValue("id"), actorOf(caller))
+	svc, err := h.scope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out, err := svc.Step(r.Context(), r.PathValue("id"), actorOf(caller))
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -170,7 +242,12 @@ func (h *Handler) Run(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusForbidden, "需要管理员权限")
 		return
 	}
-	out, err := h.Service.Run(r.Context(), r.PathValue("id"), actorOf(caller))
+	svc, err := h.scope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out, err := svc.Run(r.Context(), r.PathValue("id"), actorOf(caller))
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -184,13 +261,18 @@ func (h *Handler) Feedback(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusForbidden, "需要管理员权限")
 		return
 	}
+	svc, err := h.scope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	var in FeedbackInput
 	if err := decodeBody(r, &in); err != nil {
 		writeErr(w, err)
 		return
 	}
 	in.Actor = actorOf(caller)
-	out, err := h.Service.Feedback(r.Context(), r.PathValue("id"), in)
+	out, err := svc.Feedback(r.Context(), r.PathValue("id"), in)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -203,7 +285,12 @@ func (h *Handler) Skills(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusUnauthorized, "请先登录")
 		return
 	}
-	out, err := h.Service.Skills(r.Context())
+	svc, err := h.scope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out, err := svc.Skills(r.Context())
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -216,7 +303,12 @@ func (h *Handler) Learning(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusUnauthorized, "请先登录")
 		return
 	}
-	out, err := h.Service.Learning(r.Context())
+	svc, err := h.scope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out, err := svc.Learning(r.Context())
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -229,7 +321,12 @@ func (h *Handler) Workspace(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusUnauthorized, "请先登录")
 		return
 	}
-	out, err := h.Service.Workspace(r.Context())
+	svc, err := h.scope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out, err := svc.Workspace(r.Context())
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -243,7 +340,12 @@ func (h *Handler) Demo(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusForbidden, "需要管理员权限")
 		return
 	}
-	out, err := h.Service.Demo(r.Context(), actorOf(caller))
+	svc, err := h.scope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out, err := svc.Demo(r.Context(), actorOf(caller))
 	if err != nil {
 		writeErr(w, err)
 		return

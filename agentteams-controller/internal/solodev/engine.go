@@ -20,6 +20,12 @@ var sprintf = fmt.Sprintf
 type Service struct {
 	Store     Store
 	Team      string
+	// Project scopes the service to one solo-dev project ("", the zero
+	// value, is the legacy default project). Requirements, run state,
+	// learning records, skills and workspace all live in that project's
+	// own state document; skill distillation targets the project's team
+	// layer when a Team CR with the project name exists.
+	Project   string
 	Audit     *audit.Client
 	Now       func() time.Time
 	TeamExists func(ctx context.Context, team string) bool
@@ -42,6 +48,50 @@ func NewService(store Store, team string, auditClient *audit.Client) *Service {
 	return &Service{Store: store, Team: team, Audit: auditClient, Now: func() time.Time { return time.Now().UTC() }}
 }
 
+// stateTeam is the team identity used for the bound project's skill layer
+// and audit records: the project name itself for named projects, the
+// configured default team for the legacy project.
+func (s *Service) stateTeam() string {
+	if s.Project != "" {
+		return s.Project
+	}
+	return s.Team
+}
+
+// For returns a project-scoped view of the service. The view shares the
+// underlying storage: when the store implements ProjectScope, reads and
+// conditional writes are bound to the project's own state document. An
+// empty project returns the receiver (legacy default project).
+func (s *Service) For(project string) *Service {
+	if project == "" {
+		return s
+	}
+	if err := ValidateProject(project); err != nil {
+		return nil
+	}
+	if s.Project == project {
+		return s
+	}
+	svc := *s
+	svc.Project = project
+	if ps, ok := s.Store.(ProjectScope); ok {
+		svc.Store = ps.For(project)
+	}
+	return &svc
+}
+
+var projectNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{2,63}$`)
+
+// ValidateProject rejects names that cannot serve as a solo-dev project:
+// they become both the state document name (enterprise/solo-dev/<name>.json)
+// and the candidate team name for the project skill layer.
+func ValidateProject(name string) error {
+	if !projectNamePattern.MatchString(name) {
+		return errorf(400, "项目名不合法（需 3-64 位小写字母、数字或连字符，以字母开头）：%s", name)
+	}
+	return nil
+}
+
 func (s *Service) now() time.Time {
 	if s.Now != nil {
 		return s.Now()
@@ -57,7 +107,7 @@ func (s *Service) recordAudit(ctx context.Context, actor, action, target, detail
 		Who:        actor,
 		Role:       "admin",
 		Target:     target,
-		TargetTeam: s.Team,
+		TargetTeam: s.stateTeam(),
 		Action:     "solo_dev_" + action,
 		Detail:     detail,
 	})
@@ -74,7 +124,7 @@ func (s *Service) mutate(ctx context.Context, fn func(*State) error) (*State, er
 			return nil, err
 		}
 		if state.Team == "" {
-			state.Team = s.Team
+			state.Team = s.stateTeam()
 		}
 		if err := fn(state); err != nil {
 			return nil, err
@@ -794,6 +844,31 @@ func containsString(list []string, v string) bool {
 }
 
 // ── Read views ────────────────────────────────────────────────────────
+
+// ProjectInfo is one solo-dev project entry for the projects listing. The
+// legacy default project is not listed; clients always render it first as
+// the implicit "默认" entry.
+type ProjectInfo struct {
+	Name string `json:"name"`
+	Team string `json:"team"`
+}
+
+// Projects lists named solo-dev projects that already have a persisted
+// state document, sorted by name.
+func (s *Service) Projects(ctx context.Context) ([]ProjectInfo, error) {
+	out := []ProjectInfo{}
+	if pl, ok := s.Store.(ProjectLister); ok {
+		names, err := pl.Projects(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range names {
+			out = append(out, ProjectInfo{Name: n, Team: n})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
 
 func (s *Service) Overview(ctx context.Context) (Overview, error) {
 	state, err := s.Store.Load(ctx)
