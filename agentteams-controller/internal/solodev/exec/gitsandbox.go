@@ -9,6 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
+
+	"crypto/rand"
+	"encoding/hex"
 
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/gitbroker"
 )
@@ -30,14 +34,60 @@ type GitSandbox struct {
 
 	mu       sync.Mutex
 	bindings map[string]Binding
+
+	// harness is the optional adapter slot (§12.5): when attached and
+	// enabled, Open starts the harness runtime inside the session worktree
+	// and the layer implements RequirementRunner, replacing the built-in
+	// deterministic development step. The git layer keeps owning branches
+	// and merge-back either way.
+	harness         HarnessAdapter
+	harnessEnabled  bool
+	harnessHandles  map[string]RuntimeHandle // branch → runtime handle
+	harnessGen      map[string]int64         // branch → recovery generation
 }
 
 func NewGitSandbox(root string) *GitSandbox {
 	return &GitSandbox{
-		broker:   gitbroker.New(root),
-		root:     root,
-		bindings: map[string]Binding{},
+		broker:         gitbroker.New(root),
+		root:           root,
+		bindings:       map[string]Binding{},
+		harnessHandles: map[string]RuntimeHandle{},
+		harnessGen:     map[string]int64{},
 	}
+}
+
+// SetHarness attaches (or replaces) the harness adapter for this layer.
+// enabled=false detaches it: the layer falls back to the built-in
+// deterministic executor ("builtin" runtime).
+func (g *GitSandbox) SetHarness(adapter HarnessAdapter, enabled bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.harness = adapter
+	g.harnessEnabled = enabled && adapter != nil
+	if !g.harnessEnabled {
+		g.harnessHandles = map[string]RuntimeHandle{}
+		g.harnessGen = map[string]int64{}
+	}
+}
+
+// harnessMode reports whether sessions open with a harness runtime.
+func (g *GitSandbox) harnessMode() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.harnessEnabled
+}
+
+// newProcessID generates a fresh AGENTTEAMS_PROCESS_ID per runtime start
+// (a restart always re-registers with a new identity per the recovery
+// boundaries).
+func newProcessID() string {
+	return "solodev-" + strings.ReplaceAll(time.Now().UTC().Format("20060102T150405.000000000"), ".", "") + "-" + strings.ToLower(shaHex())
+}
+
+func shaHex() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 func (g *GitSandbox) Name() string  { return NameGitSandbox }
@@ -152,7 +202,39 @@ func (g *GitSandbox) Open(ctx context.Context, job Job) (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
-	return Session{ID: branch, Branch: branch, BaseSHA: baseSHA, Head: head, Sandbox: "worktree"}, nil
+	session := Session{ID: branch, Branch: branch, BaseSHA: baseSHA, Head: head, Sandbox: "worktree"}
+
+	// Harness mode: start the runtime inside the session worktree
+	// (§12.5). The git contract above is untouched; the adapter owns the
+	// native launch per the harness admission standard.
+	if g.harnessMode() {
+		g.mu.Lock()
+		adapter := g.harness
+		g.mu.Unlock()
+		spec := StartSpec{
+			Runtime:     adapter.RuntimeName(),
+			Role:        "worker",
+			Team:        job.Project,
+			Workspace:   worktree,
+			ProcessID:   newProcessID(),
+			ControllerURL: job.ControllerURL,
+			TokenFile:   job.TokenFile,
+		}
+		handle, herr := adapter.StartRuntime(ctx, spec)
+		if herr != nil {
+			return Session{}, fmt.Errorf("harness runtime start: %w", herr)
+		}
+		g.mu.Lock()
+		g.harnessHandles[branch] = handle
+		if _, ok := g.harnessGen[branch]; !ok {
+			g.harnessGen[branch] = 1
+		}
+		g.mu.Unlock()
+		session.Sandbox = "harness:" + handle.Runtime
+		session.ProcessID = handle.ProcessID
+		session.Generation = g.harnessGen[branch]
+	}
+	return session, nil
 }
 
 func (g *GitSandbox) Observe(ctx context.Context, sessionID string) (Observation, error) {
@@ -356,6 +438,88 @@ func (g *GitSandbox) Abort(ctx context.Context, sessionID string) error {
 		return nil // unknown session ids are a no-op by contract
 	}
 	return g.removeWorktree(ctx, session.project, session.worktree)
+}
+
+// harnessOf returns the attached adapter and the branch's runtime handle.
+func (g *GitSandbox) harnessOf(branch string) (HarnessAdapter, RuntimeHandle, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.harnessEnabled {
+		return nil, RuntimeHandle{}, false
+	}
+	handle, ok := g.harnessHandles[branch]
+	if !ok {
+		return nil, RuntimeHandle{}, false
+	}
+	return g.harness, handle, true
+}
+
+// RunRequirement implements the optional RequirementRunner capability
+// (§12.5): with a harness adapter attached, the deterministic development
+// step is replaced by the harness runtime executing the requirement inside
+// the session worktree. The receipt is the loop's execution evidence.
+func (g *GitSandbox) RunRequirement(ctx context.Context, sessionID string, job RequirementJob) (RunReceipt, error) {
+	adapter, handle, ok := g.harnessOf(sessionID)
+	if !ok {
+		return RunReceipt{}, fmt.Errorf("%w: no harness runtime for session %s", ErrSessionUnknown, sessionID)
+	}
+	receipt, err := adapter.RunRequirement(ctx, handle, RequirementJob{
+		SessionID: sessionID,
+		Branch:    sessionID,
+		Prompt:    job.Prompt,
+	})
+	if err != nil {
+		return RunReceipt{}, err
+	}
+	if receipt.ProcessID != "" {
+		g.mu.Lock()
+		g.harnessHandles[sessionID] = RuntimeHandle{Runtime: adapter.RuntimeName(), ProcessID: receipt.ProcessID, StartedAt: handle.StartedAt}
+		g.mu.Unlock()
+	}
+	return receipt, nil
+}
+
+// HarnessHealth reads the unified health result of a session's runtime
+// (docs/design/harness-health.md); the adapter owns the native probe.
+func (g *GitSandbox) HarnessHealth(ctx context.Context, sessionID string) (HealthStatus, error) {
+	adapter, handle, ok := g.harnessOf(sessionID)
+	if !ok {
+		return HealthStatus{}, fmt.Errorf("%w: no harness runtime for session %s", ErrSessionUnknown, sessionID)
+	}
+	return adapter.Health(ctx, handle), nil
+}
+
+// HarnessResume continues an interrupted session runtime after a restart:
+// a new process id and a bumped generation follow the recovery boundaries —
+// unknown side effects keep the verification boundary, the git layer state
+// (branch + worktree) stays authoritative.
+func (g *GitSandbox) HarnessResume(ctx context.Context, sessionID string) (RunReceipt, error) {
+	if _, err := g.resolve(sessionID); err != nil {
+		return RunReceipt{}, err
+	}
+	g.mu.Lock()
+	adapter := g.harness
+	enabled := g.harnessEnabled
+	var handle RuntimeHandle
+	var gen int64
+	if enabled {
+		g.harnessGen[sessionID]++
+		gen = g.harnessGen[sessionID]
+		handle = RuntimeHandle{
+			Runtime:   adapter.RuntimeName(),
+			ProcessID: newProcessID(),
+			StartedAt: time.Now().UTC(),
+		}
+		g.harnessHandles[sessionID] = handle
+	}
+	g.mu.Unlock()
+	if !enabled {
+		return RunReceipt{}, fmt.Errorf("%w: no harness runtime for session %s", ErrSessionUnknown, sessionID)
+	}
+	if err := adapter.Resume(ctx, handle, handle.ProcessID, gen); err != nil {
+		return RunReceipt{}, err
+	}
+	return RunReceipt{ProcessID: handle.ProcessID, OK: true}, nil
 }
 
 func (g *GitSandbox) removeWorktree(ctx context.Context, project, worktree string) error {

@@ -85,6 +85,11 @@ type Job struct {
 	BaseBranch    string `json:"baseBranch,omitempty"` // fallback: binding / mirror default
 	Prompt        string `json:"prompt,omitempty"`     // development instruction for the sandbox runtime
 	Runtime       string `json:"runtime,omitempty"`    // worker runtime; empty = deployment default
+	// ControllerURL / TokenFile are the harness launch variables
+	// (AGENTTEAMS_CONTROLLER_URL / AGENTTEAMS_AUTH_TOKEN_FILE) forwarded
+	// to StartSpec in harness mode; credentials stay by reference.
+	ControllerURL string `json:"controllerUrl,omitempty"`
+	TokenFile     string `json:"tokenFile,omitempty"`
 }
 
 // Session is a live or delivered execution session handle. The ID is
@@ -95,10 +100,15 @@ type Session struct {
 	Branch  string `json:"branch"`
 	BaseSHA string `json:"baseSha"`
 	Head    string `json:"head"`
-	// Sandbox identifies the run environment backing the session
-	// ("worktree" for the P1 execution environment; a container / pod
-	// reference for container-backed implementations).
+	// Sandbox identifies the run environment backing the session:
+	// "worktree" for the built-in deterministic executor, or
+	// "harness:<runtime>" when a HarnessAdapter owns development.
 	Sandbox string `json:"sandbox,omitempty"`
+	// ProcessID / Generation carry the harness runtime identity for
+	// recovery semantics (harness-recovery-boundaries): a restart
+	// re-registers with a new process id and a bumped generation.
+	ProcessID  string `json:"processId,omitempty"`
+	Generation int64  `json:"generation,omitempty"`
 }
 
 // Observation is the live branch state of a session.

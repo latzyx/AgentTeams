@@ -142,13 +142,17 @@ type ExecutionConfig struct {
 }
 
 // ExecSession is the persisted execution session of a requirement: the
-// branch the loop opened and the sandbox backing it.
+// branch the loop opened and the sandbox backing it. ProcessID /
+// Generation carry the harness runtime identity when a HarnessAdapter owns
+// development (recovery semantics, section 12.5 of the design doc).
 type ExecSession struct {
-	ID      string `json:"id"`
-	Branch  string `json:"branch"`
-	BaseSHA string `json:"baseSha,omitempty"`
-	Head    string `json:"head,omitempty"`
-	Sandbox string `json:"sandbox,omitempty"`
+	ID         string `json:"id"`
+	Branch     string `json:"branch"`
+	BaseSHA    string `json:"baseSha,omitempty"`
+	Head       string `json:"head,omitempty"`
+	Sandbox    string `json:"sandbox,omitempty"`
+	ProcessID  string `json:"processId,omitempty"`
+	Generation int64  `json:"generation,omitempty"`
 }
 
 // Overview is the dashboard landing payload.

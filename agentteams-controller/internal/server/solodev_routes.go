@@ -33,6 +33,32 @@ func registerSoloDevRoutes(
 	if execErr != nil {
 		log.Printf("[solo-dev] execution layer disabled, falling back to embedded: %v", execErr)
 	}
+	// Harness adapter slot (§12.5): AGENTTEAMS_SOLODEV_EXEC_RUNTIME=harness
+	// hands development to a registered HarnessAdapter (from its own
+	// Harness repo) while the git layer keeps owning branches and
+	// merge-back. Core ships no adapter — an unregistered or unset adapter
+	// degrades to the built-in deterministic executor.
+	if execLayer != nil {
+		if gs, ok := execLayer.(*solodevexec.GitSandbox); ok {
+			switch os.Getenv(solodevexec.EnvRuntime) {
+			case solodevexec.RuntimeHarness:
+				name := os.Getenv(solodevexec.EnvAdapter)
+				if name == "" {
+					log.Printf("[solo-dev] harness runtime requested but %s is empty; staying with builtin executor", solodevexec.EnvAdapter)
+					break
+				}
+				if adapter := solodevexec.Adapter(name); adapter != nil {
+					gs.SetHarness(adapter, true)
+				} else {
+					log.Printf("[solo-dev] harness adapter %q not registered; staying with builtin executor", name)
+				}
+			case "", solodevexec.RuntimeBuiltin:
+				// Built-in deterministic executor (default).
+			default:
+				log.Printf("[solo-dev] unknown %s value %q; staying with builtin executor", solodevexec.EnvRuntime, os.Getenv(solodevexec.EnvRuntime))
+			}
+		}
+	}
 	svc := solodev.NewService(store, solodev.DefaultTeam, audit.NewClient(deps.OSS))
 	svc.Exec = execLayer
 	if deps.Client != nil {

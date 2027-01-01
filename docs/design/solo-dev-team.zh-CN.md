@@ -278,4 +278,45 @@ var ErrMergeConflict = errors.New("exec layer: merge conflict")
 |---|---|---|
 | P0 | `internal/solodev/exec` 接口 + `FromEnv` 选型 + Embedded 默认实现（零行为变化）+ 状态文档扩展字段（`execution` / 需求级 `session`）+ 单测 | 已实现 |
 | P1 | `git-sandbox` 实现：BindProject→EnsureMirror（refspec 改写防覆盖）、Open→Prepare 建 `agentteams/solodev/<project>/<reqId>` 分支 worktree、Observe（含未提交文件）、Deliver（commit + ff-only/显式合并回基线，冲突 `ErrMergeConflict`）、Abort；执行环境为独立 worktree（会话态按分支名确定性解析，控制器重启可续）；API：`POST/GET /solo-dev/projects/{project}/binding` 与默认项目 `/solo-dev/binding`；引擎只依赖 Layer/FileWriter 接口，失败与冲突转 needs_human；测试：exec 包真实 git 生命周期/冲突/幂等、引擎级 fake 层六场景、server 层真实 mux + 鉴权 + git 端到端 | 已实现 |
-| P2 | 容器化沙箱后端（docker/k8s/sandbox worker 挂载 worktree，`Job.Runtime` 生效）、Deliver 可选改为开 PR / 评审流、Repository CR 名称作为绑定来源、Dashboard 会话/变更视图 | 待实现 |
+| P2 | 容器化沙箱后端（docker/k8s/sandbox worker 挂载 worktree，`Job.Runtime` 生效）、Deliver 可选改为开 PR / 评审流、Repository CR 名称作为绑定来源、Dashboard 会话/变更视图 | 接口适配位已预留，待实现 |
+
+### 12.5 Harness 执行器适配位（g-agentteams#446，按 harness-integration-guide 对齐）
+
+出处：lazy-zyx 在 g-agentteams#446 的原话：「我们的一人团队里面是不是可以引入 harness 呢，做增强啊」。目标：把正式 Harness 运行时（codex / claudecode / qwenpaw / …）作为「分支 + 沙箱执行」的可插拔后端之一，增强/替代示例工程的确定性检查。**可行性结论：可行，且不需要改 Layer 接口**——`Job.Runtime`、`Session.Sandbox` 预留位正好承接；关键解耦点是两层正交：**git 层继续管分支、worktree 与交付合回（契约不变），Harness 层管「谁来开发验证」**。
+
+**实现归属（对齐接入边界）**：Core 只维护适配接口、注册表、健康结果消费与恢复语义；适配器实现（SDK 调用、配置/消息转换、原生会话与回执注入）放对应独立 Harness 仓库，经 `exec.RegisterAdapter(name, factory)` 构建注入。Core 不嵌入任何 SDK，Core 自带适配器数量恒为零（测试钉住）。
+
+接口抽象（`internal/solodev/exec/harness.go`，对齐 harness 准入边界）：
+
+```go
+type HarnessAdapter interface {
+    RuntimeName() string
+    // 运行时启动：对齐 AGENTTEAMS_CONTROLLER_URL / AUTH_TOKEN_FILE（凭据
+    // 按引用）/ AGENTTEAMS_AGENT_ROLE / AGENTTEAMS_TEAM_NAME /
+    // AGENTTEAMS_PROCESS_ID（每次启动新身份）。
+    StartRuntime(ctx, StartSpec) (RuntimeHandle, error)
+    // 健康检查：消费统一健康契约结果（ok | failed | unknown），
+    // 原生探测与模型协议留在 Harness 仓库。
+    Health(ctx, handle) HealthStatus
+    // 需求执行：task/v1 begin/submit 语义或原生会话，落在会话 worktree，
+    // 回执（processId + 原生 session/turn 证据）即闭环时间线证据。
+    RunRequirement(ctx, handle, RequirementJob) (RunReceipt, error)
+    // 恢复：process_id / generation 语义按 harness-recovery-boundaries ——
+    // 重启用新 process id 重新登记、代次递增；副作用未知保留核验边界，
+    // git 层状态（分支 + worktree）始终权威。
+    Resume(ctx, handle, processID string, generation int64) error
+}
+```
+
+引擎行为（已实现）：harness 会话（`session.sandbox` 前缀 `harness:`）在 `planned→working` 一步委派 `RequirementRunner`（Layer 可选能力，由 GitSandbox 在挂载适配器时实现），回执即验收证据并写入时间线（`harness-run`）；**确定性检查与自修在 harness 模式下整体跳过**——它们绝不能修改真实实现；后续 delivered→done 的合回（Deliver）不变。回执未通过、运行失败 → `needs_human`。
+
+切换配置：
+
+| 环境变量 | 值 | 行为 |
+|---|---|---|
+| `AGENTTEAMS_SOLODEV_EXEC_RUNTIME` | `builtin`（默认） | 内置确定性执行器，现状不变 |
+| | `harness` | 开发委派给注册的 HarnessAdapter；未注册或未配置适配器名时降级 builtin 并记日志 |
+| `AGENTTEAMS_SOLODEV_EXEC_ADAPTER` | 适配器名 | harness 模式必填（如 `codex`） |
+| `AGENTTEAMS_SOLODEV_EXEC` | 不变 | `embedded` / `git-sandbox` / `off`（harness 仅在 `git-sandbox` 下生效） |
+
+状态文档：需求级 `session` 新增可选 `processId` / `generation`（向后兼容）。测试：exec 层 fake 适配器全生命周期（启动变量对齐、委派、健康、恢复代次、交付合回不变、卸载回退、启动失败不静默）、Core 零适配器钉住；引擎级委派流程（单步到 verifying、时间线证据、确定性 marker 不落盘、交付合回）与失败/回执未通过转 needs_human。

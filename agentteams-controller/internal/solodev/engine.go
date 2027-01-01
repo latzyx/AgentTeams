@@ -702,6 +702,51 @@ func (s *Service) workspace(ctx context.Context, state *State, req *Requirement,
 	return &wsStore{ctx: ctx, state: state, fw: fw, session: req.Session.ID, base: LayerWorkspace}, LayerWorkspace, nil
 }
 
+// harnessSession reports whether the requirement's execution session is
+// owned by a HarnessAdapter ("harness:<runtime>" sandbox).
+func (s *Service) harnessSession(req *Requirement) bool {
+	return req.Session != nil && strings.HasPrefix(req.Session.Sandbox, "harness:")
+}
+
+// harnessVerify hands the requirement to the harness runtime and records
+// its receipt as the verification evidence. The deterministic checks and
+// self-heal are skipped — they must never patch a real implementation.
+// A non-ok result returns (reason, false) and the caller parks the
+// requirement on needs_human.
+func (s *Service) harnessVerify(ctx context.Context, state *State, req *Requirement, now time.Time, actor string) (string, bool) {
+	runner, ok := s.Exec.(exec.RequirementRunner)
+	if !ok {
+		return "执行层未启用 Harness 运行时，无法推进 " + req.Session.Branch, false
+	}
+	receipt, err := runner.RunRequirement(ctx, req.Session.ID, exec.RequirementJob{
+		SessionID: req.Session.ID,
+		Branch:    req.Session.Branch,
+		Prompt:    strings.TrimSpace(req.Title + "\n" + req.Body),
+	})
+	if err != nil {
+		return "Harness 执行失败：" + err.Error(), false
+	}
+	if receipt.ProcessID != "" {
+		req.Session.ProcessID = receipt.ProcessID
+	}
+	if !receipt.OK {
+		return "Harness 执行回执未通过：" + receipt.Summary, false
+	}
+	if receipt.SessionID != "" {
+		req.Session.Head = receipt.SessionID
+	}
+	req.Status = StatusVerifying
+	req.Runs = append(req.Runs,
+		Run{Stage: "working", Status: "ok", Checks: []CheckResult{{Name: "Harness 开发执行", OK: true, Detail: receipt.Summary}}, At: now},
+		Run{Stage: "verifying", Status: "ok", Checks: []CheckResult{{Name: "Harness 回执证据", OK: true, Detail: receipt.SessionID}}, At: now},
+	)
+	req.Timeline = append(req.Timeline,
+		Event{At: now, Actor: actor, Action: "harness-run", Detail: "Harness 运行时完成开发与验证（进程 " + receipt.ProcessID + "，回执会话 " + receipt.SessionID + "）"},
+		Event{At: now, Actor: actor, Action: "verifying", Detail: "以 Harness 回执为验收证据，确定性检查已跳过"},
+	)
+	return "", true
+}
+
 // blockRequirement parks a requirement on needs_human with the given
 // reason — execution-layer failures and merge conflicts are human
 // decisions, never silent successes (guardrails 2 and 3).
@@ -771,12 +816,20 @@ func (s *Service) Step(ctx context.Context, id, actor string) (*Requirement, err
 			req.Timeline = append(req.Timeline, Event{At: now, Actor: actor, Action: "planned", Detail: "自动拆解为 4 个角色步骤"})
 		case StatusPlanned:
 			// Development step: open the execution session (branch +
-			// sandbox) when the layer is active, write the core
+			// sandbox) when the layer is active. In harness mode the
+			// registered HarnessAdapter owns development (section 12.5);
+			// otherwise the deterministic executor writes the core
 			// implementation, intentionally leaving UI wiring and test
 			// case to the verification/self-heal gate.
 			w, base, werr := s.workspace(ctx, state, req, true, now)
 			if werr != nil {
 				s.blockRequirement(req, now, actor, werr.Error())
+				break
+			}
+			if s.harnessSession(req) {
+				if reason, ok := s.harnessVerify(ctx, state, req, now, actor); !ok {
+					s.blockRequirement(req, now, actor, reason)
+				}
 				break
 			}
 			jsPath := base + "/validation.js"
@@ -795,6 +848,12 @@ func (s *Service) Step(ctx context.Context, id, actor string) (*Requirement, err
 			w, _, werr := s.workspace(ctx, state, req, false, now)
 			if werr != nil {
 				s.blockRequirement(req, now, actor, werr.Error())
+				break
+			}
+			if s.harnessSession(req) {
+				if reason, ok := s.harnessVerify(ctx, state, req, now, actor); !ok {
+					s.blockRequirement(req, now, actor, reason)
+				}
 				break
 			}
 			checks := s.checkWorkspace(w, req)
