@@ -226,6 +226,12 @@ type Lease struct {
 	counter   bool
 	qty       int64
 	ref       string
+	subject   Subject
+	team      string
+	dimension string
+	source    string
+	actor     string
+	eventID   string
 	committed bool
 	released  bool
 	mu        sync.Mutex
@@ -254,6 +260,33 @@ func (l *Lease) Commit(ctx context.Context) error {
 		l.committed = true
 		return nil
 	}
+	// Committing a counter reservation meters the same quantity as recorded
+	// usage, so append an idempotent UsageEvent alongside the ledger update.
+	var ev UsageEvent
+	writeEvent := l.subject.Valid() && l.dimension != ""
+	if writeEvent {
+		if l.eventID == "" {
+			l.eventID = NewEventID()
+		}
+		source := l.source
+		if source == "" {
+			source = "control-plane"
+		}
+		ev = UsageEvent{
+			ID:        l.eventID,
+			TS:        l.svc.now().UTC(),
+			Subject:   l.subject,
+			Team:      l.team,
+			Dimension: l.dimension,
+			Quantity:  l.qty,
+			Source:    source,
+			Ref:       l.ref,
+			Actor:     l.actor,
+		}
+		if _, err := l.svc.store.PutEvent(ctx, ev); err != nil {
+			return err
+		}
+	}
 	for _, level := range l.chain {
 		subject := level
 		err := l.svc.mutateLedger(ctx, subject, func(led *Ledger) error {
@@ -272,6 +305,9 @@ func (l *Lease) Commit(ctx context.Context) error {
 			return nil
 		})
 		if err != nil {
+			if writeEvent {
+				_ = l.svc.store.DeleteObject(ctx, eventKey(ev))
+			}
 			return err
 		}
 	}
@@ -436,7 +472,23 @@ func (s *Service) Acquire(ctx context.Context, req AcquireRequest) (*Lease, *Exc
 		return nil, nil, acquireErr
 	}
 
-	lease := &Lease{svc: s, token: token, chain: chain, keys: keys, counter: !gauge, qty: req.Quantity, ref: req.Ref}
+	lease := &Lease{
+		svc:       s,
+		token:     token,
+		chain:     chain,
+		keys:      keys,
+		counter:   !gauge,
+		qty:       req.Quantity,
+		ref:       req.Ref,
+		subject:   req.Subject,
+		team:      req.Team,
+		dimension: req.Dimension,
+		source:    req.Source,
+		actor:     req.Actor,
+	}
+	if req.Source == "" {
+		lease.source = "control-plane"
+	}
 	if req.KeepRef && req.Ref != "" {
 		if err := s.putLeaseRef(ctx, LeaseRef{Ref: req.Ref, Token: token, Chain: chain, Keys: keys, Counter: !gauge, ExpiresAt: expires}); err != nil {
 			_ = lease.Release(ctx)

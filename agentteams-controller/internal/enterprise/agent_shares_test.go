@@ -405,4 +405,18 @@ func TestAgentSharingAttributesUsageToTeamQuota(t *testing.T) {
 	if tools.Used != 1 || tools.Limit != 5 || tools.Level != team.String() {
 		t.Fatalf("shared MCP usage not attributed to team: %+v", status.Dimensions)
 	}
+	usage, err := qs.ListUsage(ctx, quota.UsageQuery{Dimension: quota.DimToolCalls, Limit: 200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(usage.Events) != 1 {
+		t.Fatalf("shared MCP usage events = %+v, want 1", usage.Events)
+	}
+	toolEvent := usage.Events[0]
+	wantWorker := quota.Subject{Kind: quota.KindWorker, Name: "w2"}
+	if toolEvent.Subject != wantWorker || toolEvent.Team != team.Name ||
+		toolEvent.Dimension != quota.DimToolCalls || toolEvent.Quantity != 1 ||
+		toolEvent.Source != "control-plane" || toolEvent.Ref != "mcp:docs:w2" || toolEvent.Actor != "lin" {
+		t.Fatalf("shared MCP usage event = %+v", toolEvent)
+	}
 }

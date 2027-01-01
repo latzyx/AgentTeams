@@ -358,6 +358,41 @@ func TestReleaseRefReleasesKeepRefLease(t *testing.T) {
 	}
 }
 
+func TestLeaseCommitRecordsUsageEvent(t *testing.T) {
+	ctx := context.Background()
+	s := testService(t, NewMemoryStore())
+	worker := Subject{Kind: KindWorker, Name: "w1"}
+	lease, ex, err := s.Acquire(ctx, AcquireRequest{
+		Subject:   worker,
+		Team:      "alpha",
+		Dimension: DimToolCalls,
+		Quantity:  1,
+		Ref:       "mcp:docs:w1",
+		Actor:     "lin",
+	})
+	if err != nil || lease == nil || (ex != nil && ex.Hard) {
+		t.Fatalf("Acquire: lease=%v ex=%+v err=%v", lease, ex, err)
+	}
+	if err := lease.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := lease.Commit(ctx); err != nil {
+		t.Fatalf("second Commit: %v", err)
+	}
+	usage, err := s.ListUsage(ctx, UsageQuery{Subject: &worker, Team: "alpha", Dimension: DimToolCalls})
+	if err != nil {
+		t.Fatalf("ListUsage: %v", err)
+	}
+	if len(usage.Events) != 1 {
+		t.Fatalf("events=%+v, want 1", usage.Events)
+	}
+	ev := usage.Events[0]
+	if ev.Subject != worker || ev.Team != "alpha" || ev.Dimension != DimToolCalls ||
+		ev.Quantity != 1 || ev.Source != "control-plane" || ev.Ref != "mcp:docs:w1" || ev.Actor != "lin" {
+		t.Fatalf("unexpected event: %+v", ev)
+	}
+}
+
 func TestStorageDeltaClampsAtZero(t *testing.T) {
 	ctx := context.Background()
 	s := testService(t, NewMemoryStore())
