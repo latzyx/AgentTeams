@@ -183,3 +183,99 @@ intake → planned → working → verifying → delivered → done
 
 - `internal/solodev/multiproject_test.go`：项目隔离（需求/技能/学习/overview 互不可见）、并发创建不丢更新（逐文档 CAS + 有界重试）、重试耗尽报错（守护规则 3）、技能层随 Team CR 存在性切换、存量默认文档兼容（键与 `team` 字段不变）、文档键布局契约。
 - `internal/server/solodev_routes_test.go`：真实 mux + 鉴权链端到端——旧路由兼容、`?project=` 与路径式、项目列表、非法项目名 400、跨项目 404、项目内 demo 闭环、写操作限管理员。
+
+## 12. 可插拔执行层：独立仓库 + 分支 + 沙箱（g-agentteams#416，纳入 T-31）
+
+出处：lazy-zyx 在 g-agentteams#416 的原话：「项目属于独立的，然后接收到需求开启分支和沙箱运行环境进行开发的，这个要可以直接解耦能做吗」。补充要求：①项目完全独立（独立仓库/工作区归属，不只是数据隔离）；②需求接入后自动开分支并在沙箱运行环境开发验证，交付再合回；③分支 + 沙箱执行做成可解耦、可插拔的独立执行层（与闭环编排解耦、接口化、可替换/可关闭），复用 AgentTeams 已有 worker/沙箱底座。
+
+**结论：能做，且大部分底座已存在，只需要一层薄适配。**
+
+### 12.1 已有底座与本设计的关系
+
+| 已有能力 | 位置 | 在执行层中的角色 |
+|---|---|---|
+| Git 镜像 / 执行 worktree / 分支约定 / 观察 / diff / commit / 受保护分支 | `internal/gitbroker`（控制面适配器，凭据只引用不落盘） | 「开分支」与「提交」直接复用；分支命名扩一段：`agentteams/solodev/<project>/<reqId>` |
+| Repository CR（仓库来源声明） | `api/v1beta1/repository_types.go` | 项目↔独立仓库的归属声明 |
+| Worker 沙箱后端（docker / k8s pod / sandbox/SandboxSet） | `internal/backend`（`backend.Registry`） | 「沙箱运行环境」按部署形态选择；worker 挂载 worktree 开发验证 |
+| 分支快照展示模型（只读，不授权） | `internal/taskbranch` | Dashboard 需求详情里的执行/变更视图 |
+| 闭环编排与多项目状态文档 | `internal/solodev`（第 7、11 节） | 编排侧；只依赖执行层接口，不依赖任何实现 |
+
+缺口（需新增）：合并回基线（Deliver）——gitbroker 目前没有 merge；执行层以 `git merge --ff-only`（必要时 merge commit）实现，冲突转 `needs_human` 交人工，绝不静默强推。
+
+### 12.2 执行层接口契约（新增包 `internal/solodev/exec`）
+
+```go
+// Layer 是闭环编排依赖的唯一执行层抽象：可替换、可关闭。
+type Layer interface {
+    // Name 返回实现标识：embedded | git-sandbox | <custom>。
+    Name() string
+    // Enabled 为 false 时编排侧走内嵌示例工作区（等价于本层关闭）。
+    Enabled() bool
+
+    // BindProject 把项目绑定到独立仓库与工作区归属（①）。
+    // Binding.Repo 引用 Repository CR（凭据按引用传递，不落盘）。
+    BindProject(ctx context.Context, b Binding) error
+    BindingOf(ctx context.Context, project string) (Binding, bool)
+
+    // Open 在需求进入执行阶段时调用（②）：自动开分支 +
+    // 准备 worktree + 启动沙箱会话。幂等：同一 reqId 重复 Open 复用。
+    Open(ctx context.Context, job Job) (Session, error)
+
+    // Observe 返回分支进度与变更（Dashboard 只读视图，
+    // 复用 taskbranch.Snapshot 语义），供回归检查读取。
+    Observe(ctx context.Context, sessionID string) (Observation, error)
+
+    // Deliver 交付：提交变更并把分支合回基线；冲突返回
+    // ErrMergeConflict（编排侧转 needs_human，守护规则 2）。
+    Deliver(ctx context.Context, sessionID string, o DeliverOptions) (DeliverResult, error)
+
+    // Abort 取消会话：清理 worktree 与沙箱，分支保留供排查。
+    Abort(ctx context.Context, sessionID string) error
+}
+
+type Binding struct {
+    Project    string           // solo-dev 项目名
+    Repo       string           // Repository CR 名称
+    BaseBranch string           // 默认 "main"（gitbroker.DefaultBaseRef）
+    Protected  []string         // 额外受保护分支
+}
+type Job struct {
+    Project       string
+    RequirementID string
+    Branch        string   // agentteams/solodev/<project>/<reqId>
+    BaseBranch    string
+    Prompt        string   // 给沙箱内 Agent 运行时的开发指令
+    Runtime       string   // worker 运行时，默认沿用部署默认（如 codex）
+}
+type Session struct {
+    ID       string; Branch string; BaseSHA string; Head string
+    Sandbox  string   // worker 容器 / pod 标识（backend.Registry 句柄）
+}
+type Observation struct {
+    Dirty bool; Head string; Files []taskbranch.File
+}
+type DeliverOptions struct { Message string; MergeBase bool }
+type DeliverResult struct { MergedInto string; MergeCommit string; Conflict bool }
+
+// ErrMergeConflict：分支与基线冲突，需要人工决策。
+var ErrMergeConflict = errors.New("exec layer: merge conflict")
+```
+
+选型与关闭：环境变量 `AGENTTEAMS_SOLODEV_EXEC` = `embedded`（默认，纯文档内示例工作区，行为与第 7 节完全一致）/ `git-sandbox`（上述底座实现）/ `off`（执行层关闭，仅编排与沉淀）。编排侧（engine.go 的 `working`/`verifying` 步骤）只调用 `Layer` 接口：`planned→working` 时 `Open`，回归检查读 `Observe`，交付时 `Deliver`；Layer 为 nil 或未启用时退回现有文档内工作区语义——这就是「解耦」的落点：接口之外零依赖，可整体替换实现或直接关掉。
+
+项目状态文档扩展（向后兼容，仅新增可选字段）：`"execution": {"layer":"git-sandbox","repo":"<Repository CR>","baseBranch":"main"}` 与需求级 `"session": {"id","branch","baseSha","head","sandbox"}`；旧文档无此字段时行为不变。
+
+### 12.3 交付与安全边界
+
+- 分支命名沿用 gitbroker 受保护分支机制，`main`/`master`/`release/*` 不可作执行分支；合回只允许 `--ff-only` 或显式 merge commit，禁止 force push（守护规则：不越权、不静默覆盖）。
+- 凭据只引用（Repository CR → credentials），执行层不存储、不回显凭据。
+- 沙箱会话归属项目（独立工作区挂载），会话结束清理 worktree；分支保留可追溯。
+- 冲突、沙箱启动失败、超时均转 `needs_human` 并给出原因；不假装成功。
+
+### 12.4 分期
+
+| 期 | 内容 |
+|---|---|
+| P0 | `internal/solodev/exec` 接口 + 注册表 + embedded 默认实现（零行为变化）+ 状态文档扩展字段 + 单测 |
+| P1 | `git-sandbox` 实现：BindProject→EnsureMirror、Open→Prepare+沙箱启动（docker 后端）、Observe/Deliver（含 ff-only 合并）、Abort；API：`POST /solo-dev/projects/{project}/binding`、需求详情返回 `session` |
+| P2 | k8s/sandbox 后端变体；Deliver 可选改为开 PR / 评审流（复用任务评审卡） |
