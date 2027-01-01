@@ -357,3 +357,109 @@ type HarnessAdapter interface {
 
 - 引擎级（internal/solodev/refine_test.go）：嵌入式全生命周期采纳（lesson 出处 / cue / 版本 / SKILL.md 重渲染）、驳回不动技能、采纳补建缺失技能、校验（404 / 409 / 400）、对比结论表驱动、提案器注册表 + 自动提案 + 失败响亮可兜底、layer 模式候选注入 edit 探针工作区而 base 不注入。
 - 路由级（internal/server/solodev_refine_routes_test.go）：真实 mux + 鉴权链端到端（默认项目全流程、权限门、404 契约、项目隔离）。
+
+## 14. P2b 预备：适配器注入契约与准入验收（g-agentteams#490 选型 b）
+
+第一个真适配器（建议 codex，worker 角色）实现在对应独立 Harness 仓库；本节把 Core 侧能预备的全部就绪：注入接缝、可复用准入测试套件、适配器骨架与验收清单。仓库/环境就绪后直接填实现、跑验收即可。
+
+### 14.1 构建注入接缝（`internal/harnessadapters`）
+
+Core 构建不含任何适配器（exec 测试钉住零注册）。注入步骤：
+
+1. Harness 仓库以 git 子模块钉到已测发布版（如 `agentteams-harness-codex/`），其 Go 包在 `init()` 里 `exec.RegisterAdapter("codex", factory)`；
+2. `internal/harnessadapters/adapters.go` 增加一行 blank import（该文件只有包注释与说明，注入即改此文件）；
+3. 运行时以 `AGENTTEAMS_SOLODEV_EXEC_RUNTIME=harness` + `AGENTTEAMS_SOLODEV_EXEC_ADAPTER=codex` 选择；未注册名自动降级 builtin 并记日志（已有行为）。
+
+约束：适配器包不得把模型 SDK 引入 Core 的依赖图之外的部分（其 SDK 依赖留在自己 module）；凭据只按引用（`AGENTTEAMS_AUTH_TOKEN_FILE`）。
+
+### 14.2 适配器骨架（codex，worker 角色）
+
+Harness 仓库侧的骨架（拷入后填 TODO）：
+
+```go
+package solodev
+
+import (
+    "context"
+    "fmt"
+    "os"
+    "os/exec"
+
+    "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/solodev/exec"
+)
+
+// Adapter runs the codex harness entrypoint with the formal launch
+// variables; the session worktree is the workspace.
+type Adapter struct{ bin string } // codex harness CLI / image entrypoint
+
+func New() exec.HarnessAdapter { return &Adapter{bin: os.Getenv("AGENTTEAMS_CODEX_BIN")} }
+
+func (a *Adapter) RuntimeName() string { return "codex" }
+
+func (a *Adapter) StartRuntime(ctx context.Context, spec exec.StartSpec) (exec.RuntimeHandle, error) {
+    if spec.Role != "worker" {
+        return exec.RuntimeHandle{}, fmt.Errorf("codex adapter: role %q not admitted; worker only", spec.Role)
+    }
+    // TODO: launch the harness entrypoint (process or container) with:
+    //   AGENTTEAMS_CONTROLLER_URL=spec.ControllerURL
+    //   AGENTTEAMS_AUTH_TOKEN_FILE=spec.TokenFile   (credential by reference)
+    //   AGENTTEAMS_AGENT_ROLE=worker  AGENTTEAMS_TEAM_NAME=spec.Team
+    //   AGENTTEAMS_PROCESS_ID=spec.ProcessID          (new identity per launch)
+    // working dir = spec.Workspace (the session worktree)
+    // return the real handle (runtime + processId), error on any failure.
+    return exec.RuntimeHandle{}, errors.New("TODO: implement launch")
+}
+
+func (a *Adapter) Health(ctx context.Context, h exec.RuntimeHandle) exec.HealthStatus {
+    // TODO: consume the unified health contract (harness-health.md) from
+    // the launched runtime; map to ok|failed|unknown only. Unknown handle
+    // => unknown, never an empty status or a panic.
+    return exec.HealthStatus{Status: "unknown", Reason: "TODO"}
+}
+
+func (a *Adapter) RunRequirement(ctx context.Context, h exec.RuntimeHandle, job exec.RequirementJob) (exec.RunReceipt, error) {
+    // TODO: run the requirement in the worktree via task/v1 begin/submit or
+    // a native codex session; the receipt (processId + native session/turn
+    // evidence) is the loop's acceptance evidence. An OK receipt MUST carry
+    // identity or session evidence — never a bare OK.
+    return exec.RunReceipt{}, errors.New("TODO: implement run")
+}
+
+func (a *Adapter) Resume(ctx context.Context, h exec.RuntimeHandle, processID string, generation int64) error {
+    // TODO: harness-recovery-boundaries — re-register under the new process
+    // id; unknown side effects keep the verification boundary; git layer
+    // state stays authoritative.
+    return errors.New("TODO: implement resume")
+}
+
+func init() { exec.RegisterAdapter("codex", New) }
+```
+
+### 14.3 验收清单（指南 §7 → 适配器范围映射）
+
+验收分两层。**第一层（可自动化，本轮已就绪）**：`internal/solodev/exec/admittance` 测试套件，Harness 仓库在自己的测试里调用：
+
+- `admittance.CheckContract(t, "codex", adapter)`：运行时名非空；健康契约闭集（ok/failed/unknown），未知 handle 不 panic、不空状态；
+- `admittance.Lifecycle(t, "codex", adapter, live)`：启动变量齐全、handle 带新 processId、健康闭集、OK 回执必须带身份/会话证据（裸 OK 判失败）、Resume 新身份成功、再次启动产生新 processId；
+- `admittance.StartFailure(t, adapter, failingStart)`：启动失败必须返回 error（响亮，不静默成功）。
+
+**第二层（需真实环境，按指南 §7 记录）**：
+
+| 验收项 | 范围（worker/worktree） | 证据 |
+| --- | --- | --- |
+| 启动与契约 | 正式入口、真实 SDK 调用、真实 Trace、技能加载 | 实际模型请求记录 + 公共 Task 记录 |
+| 简单/复杂任务 | 各 10 组干净协议成功（300s/900s 目标） | tests/task-protocol 运行汇总 |
+| 同 Harness 重启 | 检查点在、有剩余步骤时重启续跑 | 原 Worker/Task ID 保持、步骤仅执行一次 |
+| 并发与异常 | 重复投递、提交响应未知、取消 | 来源匹配、幂等、未知副作用待核验 |
+| 会话独立调度 | worktree 内并行会话互不串用 | 两侧各自交付 |
+| 引擎闭环 | S2 精炼实验 edit 探针产生**真实行为对比** | 对比结论 ≠ equal 的证据 + 技能采纳记录 |
+
+准入结论需同时给出两层结果：第一层全绿 + 第二层按指南 §7 记录（20 组协议、重启与异常门禁）。第二层无法在 Core CI 自动化的部分保留原始尝试记录，报告单列。
+
+### 14.4 就绪状态
+
+- [x] `internal/solodev/exec/admittance`：准入测试套件（含自测：契约正确 adapter 通过、裸 OK 回执/复用身份/空健康状态/Resume 失败/静默启动失败均被捕获）
+- [x] `internal/harnessadapters`：注入接缝（默认零 import，Core 零适配器不变）
+- [x] 适配器骨架（§14.2）与验收清单（§14.3）
+- [ ] codex 适配器实现（Harness 仓库）
+- [ ] §7 真实环境验收（需 codex CLI/镜像与模型凭据）
