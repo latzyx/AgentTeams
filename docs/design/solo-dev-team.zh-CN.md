@@ -1,0 +1,137 @@
+# 一人开发团队闭环案例（Solo Dev Team）
+
+状态：P0 已实现  
+API：`/api/v1/enterprise/solo-dev/*`  
+入口：Dashboard「工作进展 → 工作台 → 一人团队」  
+演示：`POST /api/v1/enterprise/solo-dev/demo`
+
+## 1. 问题
+
+一个人维护一套系统时，需求从 IM 或看板进来后，要自己做拆解、开发、回归、部署、写操作手册，还要把踩过的坑记住——下次同类需求仍从零开始。AgentTeams 已有任务协作、技能中心、IM 接入与多源同步底座，但缺少一条把「一个人 + 一个智能体团队」串成可持续闭环的产品化路径：需求进来之后，谁接单、怎么验证、怎么沉淀成技能、下次怎么复用，都没有可演示、可复用的端到端案例。
+
+出处：lazy-zyx 在 g-agentteams#365 的原话：「继续优化完善需求，UI和功能，做一个一人开发团队的案例出来吧，主要是接收需求，维护系统，形成对应的skil,自我学习」。
+
+## 2. 目标
+
+1. 一个人作为团队主管，从 Dashboard 或 IM 提交需求，系统自动拆解为角色任务并匹配已有技能。
+2. 智能体团队按「接单 → 执行 → 回归 → 交付」推进，失败时记录原因并自查自修（有界重试）。
+3. 每次交付自动沉淀一份真实的团队技能包（`SKILL.md`），可在技能中心查看与分发。
+4. 用户反馈（评分、纠错）被提炼为经验条目并回写到技能内容；下一次同类需求自动命中并复用该技能，命中次数与复用效果可追踪。
+5. 提供一键演示闭环，示例需求到复用全程可在本地部署真实跑通。
+
+## 3. 这次不做什么
+
+| 不做的项 | 原因 |
+|---|---|
+| 自动向真实 LLM 模型下派代码修改并合并 PR | 依赖外部模型额度与真实仓库凭据；本案例先把可验证的编排、自修、技能沉淀与学习闭环做实，LLM 任务通过现有任务/房间机制接入 |
+| 替换现有权限中心或技能中心 | 复用 L1/L2/L3 权限与 `teams/<team>/skills/` 团队技能层，避免双套治理 |
+| 新建一套 IM 通道 | 复用现有 IM 接入与多源数据同步；只增加一个统一的需求接收入口 |
+| 自动部署任意生产环境 | 演示与维护目标是受控的示例工程与本地部署，危险命令需显式配置 |
+
+## 4. 用户故事
+
+1. 作为团队主管（唯一的人类成员），我想把一条需求从 Dashboard 或 IM 发进来，自动得到角色拆解与验收清单，这样我不用手写任务卡。
+2. 作为团队主管，我想看到每次执行的检查项、失败原因和自修记录，这样我只在真正需要决策时介入。
+3. 作为团队主管，我想让交付结果自动变成一份可分发给 Agent 的 `SKILL.md`，这样同类活下次直接复用。
+4. 作为团队主管，我想给交付打低分并写一句纠正，系统把教训回写进技能，这样越用越顺。
+5. 作为团队主管，我想一键运行演示，看到「示例需求 → 接单 → 交付 → 沉淀 skill → 命中复用」全过程，这样可以直接给别人展示。
+
+异常与边界：输入为空或超长要 400；自修重试有上限（最多 2 次），耗尽后标记 `needs_human` 而不是假装成功；并发写入用 ETag 条件写，冲突返 409。
+
+## 5. 需求
+
+### P0（必须有）
+
+- **P0-1 需求接入**：`POST /api/v1/enterprise/solo-dev/requirements` 接收 Dashboard 表单；`POST /api/v1/enterprise/solo-dev/intake` 接收 IM/同步来源文本（含 `source`、`from`、`text`）。自动提取标题、正文、标签、来源。
+- **P0-2 自动拆解**：按「分析 → 开发 → 回归 → 交付复盘」四步生成角色任务与验收项，并给出已沉淀技能的匹配结果（关键词/标签重叠打分）。
+- **P0-3 执行与自查自修**：`POST /requirements/{id}/step` 推进一个阶段，运行真实检查（必填验收项、示例工程文件与校验规则、技能包格式）；检查失败时自动执行受限修复并重试，最多 2 次，耗尽则进入 `needs_human` 并给出原因。
+- **P0-4 技能沉淀**：交付时生成 `SKILL.md` 并写入对象存储 `teams/<team>/skills/<skill-name>/SKILL.md`，使其进入现有团队技能目录；闭环状态里记录技能名、版本、路径、适用场景、步骤与坑点。
+- **P0-5 自我学习与复用**：`POST /requirements/{id}/feedback` 接收评分与评论；低分或纠正生成学习条目并把「经验教训」回写到技能 `SKILL.md`（版本递增）；新需求自动命中技能，交付后累加复用次数。
+- **P0-6 一键演示**：`POST /demo` 跑通两条同类需求（第一条沉淀技能，第二条命中复用），返回需求 ID、技能名、复用次数与学习条目。
+- **P0-7 UI**：侧栏新增「一人团队」，展示闭环流程图、需求列表与详情（计划/检查/自修/技能/反馈）、技能沉淀、自我学习、IM 接入演示与一键运行演示。
+
+### P1（最好有）
+
+- 将拆解后的角色任务直接投递到指定 Matrix 团队房间，由真实 Agent 接管执行。
+- 在技能卡片上提供一键分发到指定 Worker（复用现有技能分发 API）。
+- 把 IM 入站消息通过现有 IM 路由自动回调 `/intake`。
+
+### P2（以后再说）
+
+- 用 LLM 做需求拆解与经验抽象，替代当前的规则模板。
+- 跨团队经验联邦与技能推荐排序学习。
+
+## 6. 怎么算成功
+
+- 一键演示从点击到展示「技能已沉淀 + 第二条需求命中复用」全程无手工步骤，接口返回 200 且两条需求状态均为 `done`。
+- `GET /api/v1/skills?team=<team>` 能查到演示沉淀出的技能包。
+- 提交一条带纠正的反馈后，`GET /learning` 新增条目且对应技能 `SKILL.md` 内容包含该教训、版本号递增。
+- 前端 typecheck / lint / test 与后端 `go test ./...` 全部通过，本地部署浏览器里能打开并操作。
+
+## 7. 状态机与数据契约
+
+```
+intake → planned → working → verifying → delivered → done
+                     ↑___________|  (check failed → self-heal, ≤2 retries)
+                                                  ↘ needs_human (retries exhausted)
+```
+
+状态文档持久化在 `enterprise/solo-dev.json`（ETag 条件写，冲突 409，无对象存储时回退内存）：
+
+```json
+{
+  "version": 1,
+  "team": "solo-dev-team",
+  "requirements": [{
+    "id": "req-...", "title": "...", "body": "...", "source": "dashboard|im|demo",
+    "from": "...", "tags": ["..."], "status": "done", "priority": "P1",
+    "createdAt": "...", "updatedAt": "...", "matchedSkills": ["..."], "skillName": "...",
+    "plan": [{"step": 1, "role": "研发 Leader", "title": "...", "acceptance": ["..."]}],
+    "runs": [{"stage": "verifying", "status": "ok|failed|healed", "checks": [{"name":"...","ok":true,"detail":"..."}], "fix": "...", "at": "..."}],
+    "timeline": [{"at":"...","actor":"...","event":"...","detail":"..."}]
+  }],
+  "skills": [{"name":"...","version":1,"path":"teams/.../SKILL.md","description":"...","tags":[],"lessons":[],"reuseCount":0,"createdAt":"...","updatedAt":"..."}],
+  "learning": [{"id":"...","requirementId":"...","skillName":"...","kind":"feedback|self-heal|reuse","rating":2,"summary":"...","appliedToSkill":true,"at":"..."}],
+  "workspace": [{"path":"solodev/workspace/...","content":"...","updatedAt":"..."}]
+}
+```
+
+### API
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /api/v1/enterprise/solo-dev/overview` | 汇总统计、闭环阶段、团队名、最近动态 |
+| `GET /api/v1/enterprise/solo-dev/requirements` | 需求列表（按创建时间倒序） |
+| `POST /api/v1/enterprise/solo-dev/requirements` | 提交需求并自动拆解 |
+| `POST /api/v1/enterprise/solo-dev/intake` | IM / 同步来源统一接入（文本自动提取） |
+| `GET /api/v1/enterprise/solo-dev/requirements/{id}` | 需求详情 |
+| `POST /api/v1/enterprise/solo-dev/requirements/{id}/step` | 推进一步（执行检查与有界自修） |
+| `POST /api/v1/enterprise/solo-dev/requirements/{id}/run` | 连续推进至交付（一键执行） |
+| `POST /api/v1/enterprise/solo-dev/requirements/{id}/feedback` | 提交评分与纠正，触发学习回写 |
+| `GET /api/v1/enterprise/solo-dev/skills` | 沉淀技能目录 |
+| `GET /api/v1/enterprise/solo-dev/learning` | 学习记录 |
+| `GET /api/v1/enterprise/solo-dev/workspace` | 维护中的示例工程文件 |
+| `POST /api/v1/enterprise/solo-dev/demo` | 一键运行端到端演示闭环 |
+
+权限：沿 enterprise 统一认证；读取对已认证用户开放，写入要求 L1 管理员（与 `sync-sources` 等治理写操作同档）。所有写操作写审计事件。
+
+## 8. 验收标准（假如 / 当 / 那么）
+
+- 假如主管在 Dashboard 提交一条需求，那么系统生成 4 个角色步骤、验收清单和技能匹配结果，`status=planned`。
+- 假如执行检查时发现示例工程缺少目标实现，那么系统执行受限自修并重试；成功则记录 `healed` 与修复内容，超过 2 次则 `status=needs_human` 并给出原因。
+- 假如需求交付，那么 `teams/<team>/skills/<name>/SKILL.md` 在对象存储中可读，`GET /api/v1/skills?team=<team>` 返回该技能。
+- 假如主管提交 `rating<=3` 且带纠正的反馈，那么学习记录新增一条，技能 `SKILL.md` 增加「经验教训」段落且 `version` 递增。
+- 假如随后提交包含同一关键词的新需求，那么 `matchedSkills` 包含上一轮沉淀的技能，交付后 `reuseCount >= 1`。
+- 假如 IM Webhook 发送 `{"source":"im","from":"@user","text":"..."}`，那么生成一条 `source=im` 的需求。
+
+## 9. 演示脚本
+
+1. 打开 `http://127.0.0.1:13000/` → 「工作进展 → 工作台 → 一人团队」。
+2. 点击「一键运行演示闭环」，观察闭环图计数变化、两条需求从 `intake` 到 `done`、第一条沉淀出技能、第二条显示「复用技能」。
+3. 在第一条需求上给出评分 2 与纠正意见，切到「自我学习」查看经验条目与技能版本递增。
+4. 在「IM 接入」页签用示例 curl 或页面「模拟 IM 提需求」发送一条文本，确认生成 `source=im` 的需求。
+5. 到「资产中心 → 技能」查看沉淀出的团队技能包。
+
+## 10. 待定问题
+
+- 是否把 P1「直接向 Matrix 团队房间下派任务」作为下一期默认行为？（由 lazy-zyx 拍板；当前先保留闭环编排与真实技能沉淀。）

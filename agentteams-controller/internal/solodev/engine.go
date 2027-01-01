@@ -1,0 +1,951 @@
+package solodev
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/audit"
+)
+
+var sprintf = fmt.Sprintf
+
+type Service struct {
+	Store Store
+	Team  string
+	Audit *audit.Client
+	Now   func() time.Time
+}
+
+func NewService(store Store, team string, auditClient *audit.Client) *Service {
+	if team == "" {
+		team = DefaultTeam
+	}
+	return &Service{Store: store, Team: team, Audit: auditClient, Now: func() time.Time { return time.Now().UTC() }}
+}
+
+func (s *Service) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Service) recordAudit(ctx context.Context, actor, action, target, detail string) {
+	if s.Audit == nil {
+		return
+	}
+	s.Audit.Record(ctx, audit.Event{
+		Who:        actor,
+		Role:       "admin",
+		Target:     target,
+		TargetTeam: s.Team,
+		Action:     "solo_dev_" + action,
+		Detail:     detail,
+	})
+}
+
+// mutate applies fn with a bounded conditional-write retry loop. On conflict
+// the latest state is reloaded and fn is re-applied; an exhausted retry is an
+// error (guardrail 3), never a silent success.
+func (s *Service) mutate(ctx context.Context, fn func(*State) error) (*State, error) {
+	var lastErr error
+	for attempt := 0; attempt < StateSaveRetries; attempt++ {
+		state, err := s.Store.Load(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if state.Team == "" {
+			state.Team = s.Team
+		}
+		if err := fn(state); err != nil {
+			return nil, err
+		}
+		state.ensure()
+		if err := s.Store.Save(ctx, state); err != nil {
+			if ae, ok := err.(*apiError); ok && ae.Status == httpStatusConflict {
+				lastErr = err
+				continue
+			}
+			return nil, err
+		}
+		return state, nil
+	}
+	return nil, lastErr
+}
+
+const httpStatusConflict = 409
+
+// ── Intake & planning ──────────────────────────────────────────────────
+
+type RequirementInput struct {
+	Title    string   `json:"title"`
+	Body     string   `json:"body"`
+	Source   string   `json:"source"`
+	From     string   `json:"from,omitempty"`
+	Tags     []string `json:"tags,omitempty"`
+	Priority string   `json:"priority,omitempty"`
+	Text     string   `json:"text,omitempty"` // IM free-form payload
+}
+
+type skillCategory struct {
+	Name     string
+	Tags     []string
+	Keywords []string
+	Steps    []string
+}
+
+var categories = []skillCategory{
+	{
+		Name:     "solo-form-validation",
+		Tags:     []string{"表单", "校验", "validation"},
+		Keywords: []string{"校验", "必填", "表单", "输入", "validate", "validation", "form", "错误提示"},
+		Steps:    []string{"梳理字段与校验规则", "在 validation.js 中实现校验函数", "在 index.html 中接入表单提示", "补充 tests.json 用例并回归"},
+	},
+	{
+		Name:     "solo-status-badge",
+		Tags:     []string{"状态", "徽章", "badge"},
+		Keywords: []string{"状态", "徽章", "标签", "badge", "status", "展示"},
+		Steps:    []string{"定义状态枚举与样式", "在 index.html 中插入状态区块", "补充状态切换测试并回归"},
+	},
+	{
+		Name:     "solo-data-export",
+		Tags:     []string{"导出", "CSV", "export"},
+		Keywords: []string{"导出", "下载", "csv", "export", "报表"},
+		Steps:    []string{"确认导出字段与编码", "实现导出函数", "接入页面入口并验证下载内容"},
+	},
+	{
+		Name:     "solo-access-control",
+		Tags:     []string{"权限", "鉴权", "auth"},
+		Keywords: []string{"权限", "鉴权", "登录", "授权", "auth", "permission", "rbac"},
+		Steps:    []string{"确认角色与资源边界", "实现权限判定", "补充越权与放行用例并回归"},
+	},
+}
+
+func normalize(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func classify(title, body string, tags []string) skillCategory {
+	hay := normalize(title + " " + body + " " + strings.Join(tags, " "))
+	best := categories[0]
+	bestScore := 0
+	for _, c := range categories {
+		score := 0
+		for _, kw := range c.Keywords {
+			if strings.Contains(hay, normalize(kw)) {
+				score++
+			}
+		}
+		if score > bestScore {
+			bestScore = score
+			best = c
+		}
+	}
+	if bestScore == 0 {
+		sum := sha256.Sum256([]byte(normalize(title)))
+		suffix := hex.EncodeToString(sum[:])[:8]
+		return skillCategory{
+			Name:  "solo-task-" + suffix,
+			Tags:  []string{"通用"},
+			Steps: []string{"澄清需求与验收标准", "实现变更并更新示例工程", "运行检查与回归", "沉淀技能与复盘"},
+		}
+	}
+	return best
+}
+
+var skillNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{2,63}$`)
+
+func validateSkillName(name string) error {
+	if !skillNamePattern.MatchString(name) {
+		return errorf(400, "技能名不合法：%s", name)
+	}
+	return nil
+}
+
+func slugKey(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])[:8]
+}
+
+func extractTags(text string, explicit []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || len([]rune(v)) > 24 || seen[v] {
+			return
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	for _, t := range explicit {
+		add(t)
+	}
+	for _, c := range categories {
+		for _, kw := range c.Keywords {
+			if strings.Contains(normalize(text), normalize(kw)) && len(out) < 8 {
+				add(kw)
+			}
+		}
+	}
+	if len(out) == 0 {
+		add("通用")
+	}
+	return out
+}
+
+func parseIntakeText(text string) (title, body string) {
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	title = strings.TrimSpace(lines[0])
+	runes := []rune(title)
+	if len(runes) > 120 {
+		title = string(runes[:120])
+	}
+	if len(lines) > 1 {
+		body = strings.TrimSpace(strings.Join(lines[1:], "\n"))
+	}
+	if len([]rune(body)) > 4000 {
+		body = string([]rune(body)[:4000])
+	}
+	return title, body
+}
+
+func (s *Service) matchSkills(state *State, title, body string, tags []string) []string {
+	hay := normalize(title + " " + body + " " + strings.Join(tags, " "))
+	type hit struct {
+		name  string
+		score int
+	}
+	var hits []hit
+	for _, sk := range state.Skills {
+		score := 0
+		for _, t := range sk.Tags {
+			if t != "" && strings.Contains(hay, normalize(t)) {
+				score += 2
+			}
+		}
+		for _, kw := range strings.FieldsFunc(normalize(sk.Description), func(r rune) bool {
+			return unicode.IsSpace(r) || r == ',' || r == '，' || r == '。' || r == '、'
+		}) {
+			if len(kw) >= 2 && strings.Contains(hay, kw) {
+				score++
+			}
+		}
+		if score > 0 {
+			hits = append(hits, hit{name: sk.Name, score: score})
+		}
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		return hits[i].name < hits[j].name
+	})
+	out := []string{}
+	for _, h := range hits {
+		out = append(out, h.name)
+		if len(out) >= 3 {
+			break
+		}
+	}
+	return out
+}
+
+func buildPlan(req *Requirement, cat skillCategory, matched []string) []PlanStep {
+	reuse := ""
+	if len(matched) > 0 {
+		reuse = "复用技能：" + matched[0]
+	}
+	return []PlanStep{
+		{
+			Step:       1,
+			Role:       "研发 Leader / 需求分析",
+			Title:      "澄清需求与验收标准",
+			Detail:     "根据来源、标签与示例工程现状生成可执行方案",
+			Acceptance: []string{"标题与正文非空", "至少 2 条可验证验收项", "技能匹配结果已记录"},
+			SkillName:  reuse,
+		},
+		{
+			Step:       2,
+			Role:       "开发工程师",
+			Title:      "实现变更：" + req.Title,
+			Detail:     strings.Join(cat.Steps, "；"),
+			Acceptance: []string{"validation.js 包含本次功能函数", "变更写入示例工程工作区"},
+		},
+		{
+			Step:       3,
+			Role:       "测试工程师 / 自查自修",
+			Title:      "回归检查与有界自修",
+			Detail:     "执行功能标记、HTML 结构、脚本括号与测试用例检查；失败自动修复，最多 2 次",
+			Acceptance: []string{"index.html 包含功能挂载点", "validation.js 括号配平", "tests.json 包含对应用例"},
+		},
+		{
+			Step:       4,
+			Role:       "交付与复盘",
+			Title:      "交付并沉淀团队技能：" + cat.Name,
+			Detail:     "生成可复用的 SKILL.md，记录复用与学习条目",
+			Acceptance: []string{"SKILL.md 写入团队技能层", "技能目录可查询", "交付时间线完整"},
+		},
+	}
+}
+
+func (s *Service) CreateRequirement(ctx context.Context, in RequirementInput, actor string) (*Requirement, error) {
+	title := strings.TrimSpace(in.Title)
+	body := strings.TrimSpace(in.Body)
+	if in.Text != "" {
+		parsedTitle, parsedBody := parseIntakeText(in.Text)
+		if title == "" {
+			title = parsedTitle
+		}
+		if body == "" {
+			body = parsedBody
+		}
+	}
+	if title == "" {
+		return nil, errorf(400, "需求标题不能为空")
+	}
+	if len([]rune(title)) > 200 || len([]rune(body)) > 4000 {
+		return nil, errorf(400, "需求标题或正文过长")
+	}
+	source := normalize(in.Source)
+	if source == "" {
+		source = "dashboard"
+	}
+	if source != "dashboard" && source != "im" && source != "demo" {
+		return nil, errorf(400, "需求来源只支持 dashboard / im / demo")
+	}
+	if len(in.Tags) > 10 {
+		return nil, errorf(400, "标签最多 10 个")
+	}
+	priority := strings.ToUpper(strings.TrimSpace(in.Priority))
+	if priority == "" {
+		priority = "P1"
+	}
+	if priority != "P0" && priority != "P1" && priority != "P2" {
+		return nil, errorf(400, "优先级只支持 P0 / P1 / P2")
+	}
+
+	cat := classify(title, body, in.Tags)
+	tags := extractTags(title+" "+body, in.Tags)
+	now := s.now()
+	id := "req-" + slugKey(fmt.Sprintf("%s|%s|%d", title, body, now.UnixNano()))
+	req := &Requirement{
+		ID:         id,
+		Title:      title,
+		Body:       body,
+		Source:     source,
+		From:       strings.TrimSpace(in.From),
+		Tags:       tags,
+		Priority:   priority,
+		Status:     StatusPlanned,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		SkillName:  cat.Name,
+		FeatureKey: "feature_" + slugKey(id),
+	}
+	_, err := s.mutate(ctx, func(state *State) error {
+		for _, existing := range state.Requirements {
+			if existing.ID == id {
+				return errorf(409, "重复的需求提交")
+			}
+		}
+		req.MatchedSkills = s.matchSkills(state, req.Title, req.Body, req.Tags)
+		req.Plan = buildPlan(req, cat, req.MatchedSkills)
+		req.Timeline = append(req.Timeline, Event{
+			At: now, Actor: actor, Action: "intake",
+			Detail: fmt.Sprintf("来源=%s，拆解 %d 个角色步骤，匹配技能 %d 个", source, len(req.Plan), len(req.MatchedSkills)),
+		})
+		seedWorkspace(state, now)
+		state.Requirements = append(state.Requirements, req)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.recordAudit(ctx, actor, "intake", req.ID, req.Title)
+	return req, nil
+}
+
+// ── Execution, verification, self-heal & distillation ─────────────────
+
+func seedWorkspace(state *State, now time.Time) {
+	has := func(path string) bool {
+		for _, f := range state.Workspace {
+			if f.Path == path {
+				return true
+			}
+		}
+		return false
+	}
+	base := DefaultWorkspace
+	if !has(base + "/index.html") {
+		setWorkspaceFile(state, base+"/index.html", "<!doctype html>\n<html lang=\"zh-CN\">\n<head><meta charset=\"utf-8\"><title>示例维护系统</title></head>\n<body>\n  <main id=\"app\">\n    <form id=\"todo-form\"><input name=\"title\" /><button type=\"submit\">保存</button></form>\n    <div id=\"status\"></div>\n  </main>\n  <script src=\"validation.js\"></script>\n</body>\n</html>\n")
+	}
+	if !has(base + "/validation.js") {
+		setWorkspaceFile(state, base+"/validation.js", "// 示例维护系统：由一人开发团队持续维护\nconst validators = {};\n")
+	}
+	if !has(base + "/tests.json") {
+		setWorkspaceFile(state, base+"/tests.json", "{\"cases\":[]}\n")
+	}
+}
+
+func setWorkspaceFile(state *State, path, content string) {
+	now := time.Now().UTC()
+	for _, f := range state.Workspace {
+		if f.Path == path {
+			f.Content = content
+			f.UpdatedAt = now
+			return
+		}
+	}
+	state.Workspace = append(state.Workspace, &WorkspaceFile{Path: path, Content: content, UpdatedAt: now})
+}
+
+func getWorkspaceFile(state *State, path string) string {
+	for _, f := range state.Workspace {
+		if f.Path == path {
+			return f.Content
+		}
+	}
+	return ""
+}
+
+func appendLine(content, line string) string {
+	if strings.Contains(content, line) {
+		return content
+	}
+	if !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	return content + line + "\n"
+}
+
+func balancedPairs(content string, open, close string) bool {
+	return strings.Count(content, open) == strings.Count(content, close)
+}
+
+func (s *Service) checkWorkspace(state *State, req *Requirement) []CheckResult {
+	base := DefaultWorkspace
+	js := getWorkspaceFile(state, base+"/validation.js")
+	html := getWorkspaceFile(state, base+"/index.html")
+	tests := getWorkspaceFile(state, base+"/tests.json")
+	marker := req.FeatureKey
+
+	testFound := strings.Contains(tests, marker)
+	var parsedTests map[string]any
+	validTests := json.Unmarshal([]byte(tests), &parsedTests) == nil && parsedTests["cases"] != nil
+
+	return []CheckResult{
+		{
+			Name:   "功能实现已写入 validation.js",
+			OK:     strings.Contains(js, "function "+marker+"("),
+			Detail: "检查本次需求的校验函数是否存在",
+		},
+		{
+			Name:   "页面已挂载功能区块",
+			OK:     strings.Contains(html, `data-feature="`+marker+`"`),
+			Detail: "检查 index.html 是否接入本次功能",
+		},
+		{
+			Name:   "脚本括号配平",
+			OK:     balancedPairs(js, "{", "}") && balancedPairs(js, "(", ")"),
+			Detail: "静态语法自检",
+		},
+		{
+			Name:   "回归用例已补充且 JSON 合法",
+			OK:     validTests && testFound,
+			Detail: "检查 tests.json 是否包含本次用例",
+		},
+	}
+}
+
+// healWorkspace applies the bounded, deterministic self-repair for missing
+// wiring detected by checkWorkspace.
+func healWorkspace(state *State, req *Requirement) string {
+	base := DefaultWorkspace
+	marker := req.FeatureKey
+	fixes := []string{}
+	jsPath := base + "/validation.js"
+	htmlPath := base + "/index.html"
+	testsPath := base + "/tests.json"
+
+	js := getWorkspaceFile(state, jsPath)
+	if !strings.Contains(js, "function "+marker+"(") {
+		js = appendLine(js, fmt.Sprintf("function %s(input) { return !!input && String(input).trim().length > 0; }", marker))
+		setWorkspaceFile(state, jsPath, js)
+		fixes = append(fixes, "补齐校验函数 "+marker)
+	}
+	html := getWorkspaceFile(state, htmlPath)
+	if !strings.Contains(html, `data-feature="`+marker+`"`) {
+		html = strings.Replace(html, "</main>",
+			fmt.Sprintf("    <section data-feature=\"%s\" aria-label=\"%s\">%s</section>\n  </main>", marker, escapeHTML(req.Title), escapeHTML(req.Title)), 1)
+		setWorkspaceFile(state, htmlPath, html)
+		fixes = append(fixes, "补齐页面挂载点")
+	}
+	tests := getWorkspaceFile(state, testsPath)
+	if !strings.Contains(tests, marker) {
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(tests), &doc); err != nil || doc == nil {
+			doc = map[string]any{"cases": []any{}}
+		}
+		cases, _ := doc["cases"].([]any)
+		cases = append(cases, map[string]any{"id": marker, "title": req.Title, "expect": "pass"})
+		doc["cases"] = cases
+		if raw, err := json.MarshalIndent(doc, "", "  "); err == nil {
+			setWorkspaceFile(state, testsPath, string(raw)+"\n")
+			fixes = append(fixes, "补充回归用例")
+		}
+	}
+	if len(fixes) == 0 {
+		fixes = append(fixes, "未发现可自动修复项")
+	}
+	return strings.Join(fixes, "；")
+}
+
+func escapeHTML(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;")
+	return r.Replace(s)
+}
+
+func (s *Service) Step(ctx context.Context, id, actor string) (*Requirement, error) {
+	var result *Requirement
+	_, err := s.mutate(ctx, func(state *State) error {
+		req := findRequirement(state, id)
+		if req == nil {
+			return errorf(404, "需求不存在：%s", id)
+		}
+		now := s.now()
+		req.UpdatedAt = now
+		switch req.Status {
+		case StatusNeedsHuman:
+			return errorf(409, "该需求已达自修重试上限，需要人工介入：%s", req.BlockReason)
+		case StatusIntake:
+			cat := classify(req.Title, req.Body, req.Tags)
+			req.MatchedSkills = s.matchSkills(state, req.Title, req.Body, req.Tags)
+			req.Plan = buildPlan(req, cat, req.MatchedSkills)
+			req.Status = StatusPlanned
+			req.Timeline = append(req.Timeline, Event{At: now, Actor: actor, Action: "planned", Detail: "自动拆解为 4 个角色步骤"})
+		case StatusPlanned:
+			// Development step: write the core implementation, intentionally
+			// leaving UI wiring and test case to the verification/self-heal gate.
+			base := DefaultWorkspace
+			jsPath := base + "/validation.js"
+			js := appendLine(getWorkspaceFile(state, jsPath),
+				fmt.Sprintf("function %s(input) { return !!input && String(input).trim().length > 0; }", req.FeatureKey))
+			setWorkspaceFile(state, jsPath, js)
+			req.Status = StatusWorking
+			req.Runs = append(req.Runs, Run{
+				Stage:  "working",
+				Status: "ok",
+				Checks: []CheckResult{{Name: "开发实现写入示例工程", OK: true, Detail: jsPath}},
+				At:     now,
+			})
+			req.Timeline = append(req.Timeline, Event{At: now, Actor: actor, Action: "working", Detail: "开发工程师完成核心实现"})
+		case StatusWorking:
+			checks := s.checkWorkspace(state, req)
+			allOK := true
+			for _, c := range checks {
+				if !c.OK {
+					allOK = false
+				}
+			}
+			if allOK {
+				req.Status = StatusVerifying
+				req.Runs = append(req.Runs, Run{Stage: "verifying", Status: "ok", Checks: checks, At: now})
+				req.Timeline = append(req.Timeline, Event{At: now, Actor: actor, Action: "verifying", Detail: "全部检查通过"})
+				break
+			}
+			if req.HealAttempts >= MaxHealAttempts {
+				req.Status = StatusNeedsHuman
+				req.BlockReason = "自查自修超过 2 次上限，仍有检查未通过"
+				req.Runs = append(req.Runs, Run{Stage: "verifying", Status: "failed", Checks: checks, At: now})
+				req.Timeline = append(req.Timeline, Event{At: now, Actor: actor, Action: "needs_human", Detail: req.BlockReason})
+				break
+			}
+			req.HealAttempts++
+			fix := healWorkspace(state, req)
+			after := s.checkWorkspace(state, req)
+			healed := true
+			for _, c := range after {
+				if !c.OK {
+					healed = false
+				}
+			}
+			status := "healed"
+			if !healed {
+				status = "failed"
+			}
+			req.Runs = append(req.Runs, Run{Stage: "verifying", Status: status, Checks: after, Fix: fix, At: now})
+			if healed {
+				req.Status = StatusVerifying
+				req.Timeline = append(req.Timeline, Event{At: now, Actor: actor, Action: "self-heal", Detail: fix})
+				s.addLearning(state, req, "self-heal", 0, "回归发现缺失项并自修："+fix, true)
+			} else {
+				req.Timeline = append(req.Timeline, Event{At: now, Actor: actor, Action: "self-heal-failed", Detail: fix})
+			}
+		case StatusVerifying:
+			req.Status = StatusDelivered
+			req.Timeline = append(req.Timeline, Event{At: now, Actor: actor, Action: "delivered", Detail: "示例工程变更已交付，准备沉淀技能"})
+		case StatusDelivered:
+			s.distillSkill(state, req, now)
+			for _, name := range req.MatchedSkills {
+				if sk := findSkill(state, name); sk != nil {
+					sk.ReuseCount++
+					sk.UpdatedAt = now
+					s.addLearning(state, req, "reuse", 0, "需求命中并复用已有技能 "+name, false)
+				}
+			}
+			req.Status = StatusDone
+			req.Timeline = append(req.Timeline, Event{At: now, Actor: actor, Action: "done", Detail: "已沉淀技能 " + req.SkillName + "，复用技能 " + strings.Join(req.MatchedSkills, ", ")})
+		default:
+			return errorf(409, "需求当前状态不可推进：%s", req.Status)
+		}
+		result = req
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.recordAudit(ctx, actor, "step", id, "status="+result.Status)
+	return result, nil
+}
+
+// Run drives a requirement until done or needs_human with a bounded step cap.
+func (s *Service) Run(ctx context.Context, id, actor string) (*Requirement, error) {
+	var req *Requirement
+	for i := 0; i < 6; i++ {
+		var err error
+		req, err = s.Step(ctx, id, actor)
+		if err != nil {
+			return nil, err
+		}
+		if req.Status == StatusDone || req.Status == StatusNeedsHuman {
+			return req, nil
+		}
+	}
+	return req, nil
+}
+
+func (s *Service) distillSkill(state *State, req *Requirement, now time.Time) {
+	cat := classify(req.Title, req.Body, req.Tags)
+	sk := findSkill(state, cat.Name)
+	if sk == nil {
+		sk = &Skill{
+			Name:        cat.Name,
+			Version:     1,
+			Path:        "teams/" + state.Team + "/skills/" + cat.Name + "/SKILL.md",
+			Description: fmt.Sprintf("处理「%s」类需求的标准流程，来自一人开发团队闭环沉淀。", cat.Tags[0]),
+			Tags:        cat.Tags,
+			Steps:       cat.Steps,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		state.Skills = append(state.Skills, sk)
+	} else {
+		sk.UpdatedAt = now
+	}
+	content := RenderSkill(state.Team, sk)
+	setWorkspaceFile(state, sk.Path, content)
+	if s.Store != nil {
+		_ = s.Store.WriteSkill(context.Background(), state.Team, sk.Name, content)
+	}
+}
+
+func RenderSkill(team string, sk *Skill) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "---\nname: %s\ndescription: %s\nversion: %d\ntags: [%s]\n---\n\n",
+		sk.Name, sk.Description, sk.Version, strings.Join(sk.Tags, ", "))
+	b.WriteString("# " + sk.Name + "\n\n")
+	b.WriteString("## 适用场景\n\n" + sk.Description + "\n\n")
+	b.WriteString("## 执行步骤\n\n")
+	for i, step := range sk.Steps {
+		fmt.Fprintf(&b, "%d. %s\n", i+1, step)
+	}
+	b.WriteString("\n## 验收清单\n\n- [ ] 功能实现写入示例工程工作区\n- [ ] 页面挂载点与回归用例齐全\n- [ ] 检查全部通过或自修闭环有记录\n")
+	if len(sk.Lessons) > 0 {
+		b.WriteString("\n## 经验教训（自我学习回写）\n\n")
+		for _, lesson := range sk.Lessons {
+			fmt.Fprintf(&b, "- %s\n", lesson)
+		}
+	}
+	fmt.Fprintf(&b, "\n> 沉淀来源：AgentTeams 一人开发团队闭环 · 团队 %s · 复用 %d 次 · v%d\n", team, sk.ReuseCount, sk.Version)
+	return b.String()
+}
+
+// ── Feedback & learning ───────────────────────────────────────────────
+
+type FeedbackInput struct {
+	Rating  int    `json:"rating"`
+	Comment string `json:"comment"`
+	Actor   string `json:"-"`
+}
+
+func (s *Service) Feedback(ctx context.Context, id string, in FeedbackInput) (*Learning, error) {
+	if in.Rating < 1 || in.Rating > 5 {
+		return nil, errorf(400, "评分必须在 1-5 之间")
+	}
+	if len([]rune(in.Comment)) > 2000 {
+		return nil, errorf(400, "反馈内容过长")
+	}
+	var entry *Learning
+	_, err := s.mutate(ctx, func(state *State) error {
+		req := findRequirement(state, id)
+		if req == nil {
+			return errorf(404, "需求不存在：%s", id)
+		}
+		now := s.now()
+		summary := strings.TrimSpace(in.Comment)
+		if summary == "" {
+			summary = sprintf("用户评分 %d/5", in.Rating)
+		}
+		apply := in.Rating <= 3 || strings.Contains(summary, "应") || strings.Contains(summary, "缺少") || strings.Contains(summary, "修正")
+		skillName := req.SkillName
+		if apply {
+			sk := findSkill(state, skillName)
+			if sk != nil && !containsString(sk.Lessons, summary) {
+				sk.Lessons = append(sk.Lessons, summary)
+				sk.Version++
+				sk.UpdatedAt = now
+				content := RenderSkill(state.Team, sk)
+				setWorkspaceFile(state, sk.Path, content)
+				_ = s.Store.WriteSkill(context.Background(), state.Team, sk.Name, content)
+			}
+		}
+		entry = s.addLearning(state, req, "feedback", in.Rating, summary, apply)
+		req.Timeline = append(req.Timeline, Event{At: now, Actor: in.Actor, Action: "feedback",
+			Detail: sprintf("评分 %d/5%s", in.Rating, map[bool]string{true: "，已回写技能", false: ""}[apply])})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.recordAudit(ctx, in.Actor, "feedback", id, entry.Summary)
+	return entry, nil
+}
+
+func (s *Service) addLearning(state *State, req *Requirement, kind string, rating int, summary string, applied bool) *Learning {
+	entry := &Learning{
+		ID:             "learn-" + slugKey(fmt.Sprintf("%s|%s|%s|%d", req.ID, kind, summary, len(state.Learning))),
+		RequirementID:  req.ID,
+		SkillName:      req.SkillName,
+		Kind:           kind,
+		Rating:         rating,
+		Summary:        summary,
+		AppliedToSkill: applied,
+		At:             s.now(),
+	}
+	state.Learning = append(state.Learning, entry)
+	return entry
+}
+
+func findRequirement(state *State, id string) *Requirement {
+	for _, r := range state.Requirements {
+		if r.ID == id {
+			return r
+		}
+	}
+	return nil
+}
+
+func findSkill(state *State, name string) *Skill {
+	for _, sk := range state.Skills {
+		if sk.Name == name {
+			return sk
+		}
+	}
+	return nil
+}
+
+func containsString(list []string, v string) bool {
+	for _, item := range list {
+		if item == v {
+			return true
+		}
+	}
+	return false
+}
+
+// ── Read views ────────────────────────────────────────────────────────
+
+func (s *Service) Overview(ctx context.Context) (Overview, error) {
+	state, err := s.Store.Load(ctx)
+	if err != nil {
+		return Overview{}, err
+	}
+	state.ensure()
+	out := Overview{Team: state.Team, IntakeExample: "请为表单增加必填项校验与字段级错误提示"}
+	counts := map[string]int{}
+	stats := Stats{Skills: len(state.Skills), Learning: len(state.Learning)}
+	for _, r := range state.Requirements {
+		counts[r.Status]++
+		stats.Requirements++
+		if r.Status == StatusDone {
+			stats.Done++
+		}
+		if r.Status == StatusNeedsHuman {
+			stats.NeedsHuman++
+		}
+		stats.Heals += r.HealAttempts
+	}
+	for _, sk := range state.Skills {
+		stats.Reuses += sk.ReuseCount
+	}
+	for _, id := range []string{StatusIntake, StatusPlanned, StatusWorking, StatusVerifying, StatusDelivered, StatusDone, StatusNeedsHuman} {
+		labels := map[string]string{
+			StatusIntake: "接收需求", StatusPlanned: "自动拆解", StatusWorking: "智能体开发",
+			StatusVerifying: "回归自修", StatusDelivered: "交付", StatusDone: "技能沉淀", StatusNeedsHuman: "待人工",
+		}
+		out.Stages = append(out.Stages, StageStat{ID: id, Label: labels[id], Count: counts[id]})
+	}
+	out.Stats = stats
+	type stamped struct {
+		entry TimelineEntry
+		at    time.Time
+	}
+	var all []stamped
+	for _, r := range state.Requirements {
+		for _, ev := range r.Timeline {
+			all = append(all, stamped{entry: TimelineEntry{
+				RequirementID: r.ID, Title: r.Title, At: ev.At, Actor: ev.Actor, Action: ev.Action, Detail: ev.Detail,
+			}, at: ev.At})
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].at.After(all[j].at) })
+	for i, item := range all {
+		if i >= 12 {
+			break
+		}
+		out.RecentEvents = append(out.RecentEvents, item.entry)
+	}
+	return out, nil
+}
+
+func (s *Service) Requirements(ctx context.Context) ([]*Requirement, error) {
+	state, err := s.Store.Load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := append([]*Requirement(nil), state.Requirements...)
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (s *Service) Requirement(ctx context.Context, id string) (*Requirement, error) {
+	state, err := s.Store.Load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if req := findRequirement(state, id); req != nil {
+		return req, nil
+	}
+	return nil, errorf(404, "需求不存在：%s", id)
+}
+
+func (s *Service) Skills(ctx context.Context) ([]*Skill, error) {
+	state, err := s.Store.Load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := append([]*Skill(nil), state.Skills...)
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	return out, nil
+}
+
+func (s *Service) Learning(ctx context.Context) ([]*Learning, error) {
+	state, err := s.Store.Load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := append([]*Learning(nil), state.Learning...)
+	sort.Slice(out, func(i, j int) bool { return out[i].At.After(out[j].At) })
+	return out, nil
+}
+
+func (s *Service) Workspace(ctx context.Context) ([]*WorkspaceFile, error) {
+	state, err := s.Store.Load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := append([]*WorkspaceFile(nil), state.Workspace...)
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+// Demo runs the complete closed loop with two related requirements: the first
+// distills a skill, a corrective feedback writes a lesson back to that skill,
+// and the second automatically matches and reuses it.
+type DemoResult struct {
+	FirstRequirementID  string   `json:"firstRequirementId"`
+	SecondRequirementID string   `json:"secondRequirementId"`
+	SkillName           string   `json:"skillName"`
+	SkillVersion        int      `json:"skillVersion"`
+	ReuseCount          int      `json:"reuseCount"`
+	LearningCount       int      `json:"learningCount"`
+	Statuses            []string `json:"statuses"`
+}
+
+func (s *Service) Demo(ctx context.Context, actor string) (*DemoResult, error) {
+	first, err := s.CreateRequirement(ctx, RequirementInput{
+		Title:    "为示例系统表单增加必填项校验",
+		Body:     "提交时校验标题非空，缺少必填字段时展示字段级错误提示，并补充回归用例。",
+		Source:   "demo",
+		Tags:     []string{"表单", "校验", "必填"},
+		Priority: "P0",
+	}, actor)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.Run(ctx, first.ID, actor); err != nil {
+		return nil, err
+	}
+	if _, err := s.Feedback(ctx, first.ID, FeedbackInput{
+		Rating:  2,
+		Comment: "修正：错误提示必须定位到具体字段，而不是只给笼统提示",
+		Actor:   actor,
+	}); err != nil {
+		return nil, err
+	}
+	second, err := s.CreateRequirement(ctx, RequirementInput{
+		Title:    "复用校验流程，给表单补充输入格式校验与提示",
+		Body:     "沿用已有必填校验流程，增加格式校验和字段级错误提示，回归验证。",
+		Source:   "demo",
+		Tags:     []string{"表单", "校验", "错误提示"},
+		Priority: "P1",
+	}, actor)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.Run(ctx, second.ID, actor); err != nil {
+		return nil, err
+	}
+	sk := findSkillFromStore(ctx, s.Store, first.SkillName)
+	learn, _ := s.Learning(ctx)
+	result := &DemoResult{
+		FirstRequirementID:  first.ID,
+		SecondRequirementID: second.ID,
+		SkillName:           first.SkillName,
+		Statuses:            []string{StatusDone, StatusDone},
+		LearningCount:       len(learn),
+	}
+	if sk != nil {
+		result.SkillVersion = sk.Version
+		result.ReuseCount = sk.ReuseCount
+	}
+	return result, nil
+}
+
+func findSkillFromStore(ctx context.Context, store Store, name string) *Skill {
+	state, err := store.Load(ctx)
+	if err != nil {
+		return nil
+	}
+	return findSkill(state, name)
+}

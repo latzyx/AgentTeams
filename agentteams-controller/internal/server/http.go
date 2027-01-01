@@ -814,6 +814,7 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
 				next.ServeHTTP(w, r)
 			}))
 		}
+		registerSoloDevRoutes(mux, enterpriseRoute, deps)
 		// Public: login page feature probe and WeCom SSO handshake.
 		mux.HandleFunc("GET /api/v1/enterprise/options", ent.Options)
 		mux.HandleFunc("GET /api/v1/enterprise/wecom/login", ent.WeComLogin)
