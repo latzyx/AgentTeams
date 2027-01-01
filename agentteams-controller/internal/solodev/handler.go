@@ -9,6 +9,7 @@ import (
 
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/httputil"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/solodev/exec"
 )
 
 type Handler struct {
@@ -106,6 +107,60 @@ func (h *Handler) Projects(w http.ResponseWriter, r *http.Request) {
 		"projects":    out,
 		"defaultTeam": h.Service.stateTeam(),
 	})
+}
+
+// BindInput is the repository binding request body: the repo source
+// (kind remote / local-path / local-import / internal-bare plus url or
+// path; credentials stay referenced, never embedded) and the base branch
+// the loop merges back into.
+type BindInput struct {
+	Repo       RepoRef `json:"repo"`
+	BaseBranch string  `json:"baseBranch,omitempty"`
+}
+
+// BindProject attaches the scoped project to its independent repository
+// (admin only; requires the execution layer to be enabled).
+func (h *Handler) BindProject(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.caller(r, true)
+	if !ok {
+		httputil.WriteError(w, http.StatusForbidden, "需要管理员权限")
+		return
+	}
+	svc, err := h.scope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var in BindInput
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, err)
+		return
+	}
+	cfg, err := svc.BindProject(r.Context(), exec.RepoSource(in.Repo), in.BaseBranch, actorOf(caller))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"execution": cfg})
+}
+
+// Binding returns the persisted execution binding of the scoped project.
+func (h *Handler) Binding(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.caller(r, false); !ok {
+		httputil.WriteError(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	svc, err := h.scope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	cfg, err := svc.Binding(r.Context())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"execution": cfg})
 }
 
 func (h *Handler) Overview(w http.ResponseWriter, r *http.Request) {

@@ -21,13 +21,16 @@ const (
 	StateLoadRetries  = 5
 	StateSaveRetries  = 3
 	MaxBodyBytes      = 64 << 10
-	DefaultWorkspace  = "solodev/workspace/todo-service"
 )
 
 // State is the persisted document for the closed loop.
 type State struct {
 	Version      int            `json:"version"`
 	Team         string         `json:"team"`
+	// Execution binds the project to the pluggable execution layer
+	// (docs/design/solo-dev-team.zh-CN.md §12). Absent = embedded
+	// in-document workspace.
+	Execution    *ExecutionConfig `json:"execution,omitempty"`
 	Requirements []*Requirement `json:"requirements"`
 	Skills       []*Skill       `json:"skills"`
 	Learning     []*Learning    `json:"learning"`
@@ -51,6 +54,9 @@ type Requirement struct {
 	FeatureKey    string    `json:"featureKey,omitempty"`
 	HealAttempts  int       `json:"healAttempts"`
 	BlockReason   string    `json:"blockReason,omitempty"`
+	// Session is the live execution-layer session of this requirement
+	// (branch + sandbox). Absent = the embedded document workspace.
+	Session       *ExecSession `json:"session,omitempty"`
 	Plan          []PlanStep `json:"plan"`
 	Runs          []Run     `json:"runs"`
 	Timeline      []Event   `json:"timeline"`
@@ -116,6 +122,33 @@ type WorkspaceFile struct {
 	Path      string    `json:"path"`
 	Content   string    `json:"content"`
 	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// RepoRef is the persisted repository source of a project execution binding
+// (gitbroker semantics: kind remote / local-path / local-import /
+// internal-bare; credentials stay referenced, never stored here).
+type RepoRef struct {
+	Kind string `json:"kind,omitempty"`
+	URL  string `json:"url,omitempty"`
+	Path string `json:"path,omitempty"`
+}
+
+// ExecutionConfig is the persisted execution-layer binding of a project.
+// Absent means the project uses the embedded document workspace.
+type ExecutionConfig struct {
+	Layer      string  `json:"layer"`
+	Source     RepoRef `json:"source,omitempty"`
+	BaseBranch string  `json:"baseBranch,omitempty"`
+}
+
+// ExecSession is the persisted execution session of a requirement: the
+// branch the loop opened and the sandbox backing it.
+type ExecSession struct {
+	ID      string `json:"id"`
+	Branch  string `json:"branch"`
+	BaseSHA string `json:"baseSha,omitempty"`
+	Head    string `json:"head,omitempty"`
+	Sandbox string `json:"sandbox,omitempty"`
 }
 
 // Overview is the dashboard landing payload.

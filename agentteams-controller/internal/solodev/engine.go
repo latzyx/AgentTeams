@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -13,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/audit"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/solodev/exec"
 )
 
 var sprintf = fmt.Sprintf
@@ -26,6 +28,9 @@ type Service struct {
 	// own state document; skill distillation targets the project's team
 	// layer when a Team CR with the project name exists.
 	Project   string
+	// Exec is the pluggable execution layer (branch + sandbox, §12 of the
+	// design doc). nil or disabled = embedded in-document workspace.
+	Exec      exec.Layer
 	Audit     *audit.Client
 	Now       func() time.Time
 	TeamExists func(ctx context.Context, team string) bool
@@ -424,7 +429,11 @@ func (s *Service) CreateRequirement(ctx context.Context, in RequirementInput, ac
 			At: now, Actor: actor, Action: "intake",
 			Detail: fmt.Sprintf("来源=%s，拆解 %d 个角色步骤，匹配技能 %d 个", source, len(req.Plan), len(req.MatchedSkills)),
 		})
-		seedWorkspace(state, now)
+		if !s.execActive() {
+			// Embedded mode only: with an execution layer the worktree is
+			// seeded when the session opens.
+			(&wsStore{ctx: ctx, state: state, base: DefaultWorkspace}).seed(now)
+		}
 		state.Requirements = append(state.Requirements, req)
 		return nil
 	})
@@ -437,24 +446,62 @@ func (s *Service) CreateRequirement(ctx context.Context, in RequirementInput, ac
 
 // ── Execution, verification, self-heal & distillation ─────────────────
 
-func seedWorkspace(state *State, now time.Time) {
-	has := func(path string) bool {
-		for _, f := range state.Workspace {
-			if f.Path == path {
-				return true
-			}
-		}
-		return false
+// DefaultWorkspace is the embedded (document) example workspace used when
+// no execution layer is attached. LayerWorkspace is the directory the loop
+// writes to inside an execution session's worktree (repo-relative).
+const (
+	DefaultWorkspace = "solodev/workspace/todo-service"
+	LayerWorkspace   = "solodev"
+)
+
+// wsStore is the loop's view of its working files: either the in-document
+// workspace (fw == nil, the embedded default) or an execution session's
+// worktree through the layer's FileWriter capability.
+type wsStore struct {
+	ctx     context.Context
+	state   *State
+	fw      exec.FileWriter
+	session string
+	base    string
+}
+
+func (w *wsStore) get(path string) string {
+	if w.fw == nil {
+		return getWorkspaceFile(w.state, path)
 	}
-	base := DefaultWorkspace
+	content, err := w.fw.ReadFile(w.ctx, w.session, path)
+	if err != nil {
+		return ""
+	}
+	return content
+}
+
+func (w *wsStore) set(path, content string) {
+	if w.fw == nil {
+		setWorkspaceFile(w.state, path, content)
+		return
+	}
+	_ = w.fw.WriteFile(w.ctx, w.session, path, content)
+}
+
+func (w *wsStore) has(path string) bool { return w.get(path) != "" }
+
+// seedWorkspace ensures the deterministic example files exist. In layer
+// mode the worktree may be a real repository, so seeds are written only
+// when missing.
+func (w *wsStore) seed(now time.Time) {
+	base := w.base
+	has := func(path string) bool {
+		return w.has(path)
+	}
 	if !has(base + "/index.html") {
-		setWorkspaceFile(state, base+"/index.html", "<!doctype html>\n<html lang=\"zh-CN\">\n<head><meta charset=\"utf-8\"><title>示例维护系统</title></head>\n<body>\n  <main id=\"app\">\n    <form id=\"todo-form\"><input name=\"title\" /><button type=\"submit\">保存</button></form>\n    <div id=\"status\"></div>\n  </main>\n  <script src=\"validation.js\"></script>\n</body>\n</html>\n")
+		w.set(base+"/index.html", "<!doctype html>\n<html lang=\"zh-CN\">\n<head><meta charset=\"utf-8\"><title>示例维护系统</title></head>\n<body>\n  <main id=\"app\">\n    <form id=\"todo-form\"><input name=\"title\" /><button type=\"submit\">保存</button></form>\n    <div id=\"status\"></div>\n  </main>\n  <script src=\"validation.js\"></script>\n</body>\n</html>\n")
 	}
 	if !has(base + "/validation.js") {
-		setWorkspaceFile(state, base+"/validation.js", "// 示例维护系统：由一人开发团队持续维护\nconst validators = {};\n")
+		w.set(base+"/validation.js", "// 示例维护系统：由一人开发团队持续维护\nconst validators = {};\n")
 	}
 	if !has(base + "/tests.json") {
-		setWorkspaceFile(state, base+"/tests.json", "{\"cases\":[]}\n")
+		w.set(base+"/tests.json", "{\"cases\":[]}\n")
 	}
 }
 
@@ -493,11 +540,11 @@ func balancedPairs(content string, open, close string) bool {
 	return strings.Count(content, open) == strings.Count(content, close)
 }
 
-func (s *Service) checkWorkspace(state *State, req *Requirement) []CheckResult {
-	base := DefaultWorkspace
-	js := getWorkspaceFile(state, base+"/validation.js")
-	html := getWorkspaceFile(state, base+"/index.html")
-	tests := getWorkspaceFile(state, base+"/tests.json")
+func (s *Service) checkWorkspace(w *wsStore, req *Requirement) []CheckResult {
+	base := w.base
+	js := w.get(base + "/validation.js")
+	html := w.get(base + "/index.html")
+	tests := w.get(base + "/tests.json")
 	marker := req.FeatureKey
 
 	testFound := strings.Contains(tests, marker)
@@ -530,28 +577,28 @@ func (s *Service) checkWorkspace(state *State, req *Requirement) []CheckResult {
 
 // healWorkspace applies the bounded, deterministic self-repair for missing
 // wiring detected by checkWorkspace.
-func healWorkspace(state *State, req *Requirement) string {
-	base := DefaultWorkspace
+func healWorkspace(w *wsStore, req *Requirement) string {
+	base := w.base
 	marker := req.FeatureKey
 	fixes := []string{}
 	jsPath := base + "/validation.js"
 	htmlPath := base + "/index.html"
 	testsPath := base + "/tests.json"
 
-	js := getWorkspaceFile(state, jsPath)
+	js := w.get(jsPath)
 	if !strings.Contains(js, "function "+marker+"(") {
 		js = appendLine(js, fmt.Sprintf("function %s(input) { return !!input && String(input).trim().length > 0; }", marker))
-		setWorkspaceFile(state, jsPath, js)
+		w.set(jsPath, js)
 		fixes = append(fixes, "补齐校验函数 "+marker)
 	}
-	html := getWorkspaceFile(state, htmlPath)
+	html := w.get(htmlPath)
 	if !strings.Contains(html, `data-feature="`+marker+`"`) {
 		html = strings.Replace(html, "</main>",
 			fmt.Sprintf("    <section data-feature=\"%s\" aria-label=\"%s\">%s</section>\n  </main>", marker, escapeHTML(req.Title), escapeHTML(req.Title)), 1)
-		setWorkspaceFile(state, htmlPath, html)
+		w.set(htmlPath, html)
 		fixes = append(fixes, "补齐页面挂载点")
 	}
-	tests := getWorkspaceFile(state, testsPath)
+	tests := w.get(testsPath)
 	if !strings.Contains(tests, marker) {
 		var doc map[string]any
 		if err := json.Unmarshal([]byte(tests), &doc); err != nil || doc == nil {
@@ -561,7 +608,7 @@ func healWorkspace(state *State, req *Requirement) string {
 		cases = append(cases, map[string]any{"id": marker, "title": req.Title, "expect": "pass"})
 		doc["cases"] = cases
 		if raw, err := json.MarshalIndent(doc, "", "  "); err == nil {
-			setWorkspaceFile(state, testsPath, string(raw)+"\n")
+			w.set(testsPath, string(raw)+"\n")
 			fixes = append(fixes, "补充回归用例")
 		}
 	}
@@ -574,6 +621,134 @@ func healWorkspace(state *State, req *Requirement) string {
 func escapeHTML(s string) string {
 	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;")
 	return r.Replace(s)
+}
+
+// ── Execution layer (branch + sandbox, §12) ───────────────────────────
+
+// execActive reports whether a pluggable execution layer owns the loop's
+// working files. nil layer or disabled layer = embedded document workspace.
+func (s *Service) execActive() bool {
+	return s.Exec != nil && s.Exec.Enabled()
+}
+
+// branchProject is the project segment of requirement branches: the
+// project's own name, or "default" for the legacy project.
+func (s *Service) branchProject() string {
+	if s.Project != "" {
+		return s.Project
+	}
+	return "default"
+}
+
+// ensureBound makes sure the layer has the project binding, re-creating it
+// from the persisted configuration after a restart.
+func (s *Service) ensureBound(ctx context.Context, state *State) error {
+	if _, ok := s.Exec.BindingOf(s.branchProject()); ok {
+		return nil
+	}
+	if state.Execution == nil {
+		return errorf(409, "项目未绑定执行仓库，请先绑定仓库后推进需求")
+	}
+	return s.Exec.BindProject(ctx, exec.Binding{
+		Project:    s.branchProject(),
+		Source:     exec.RepoSource(state.Execution.Source),
+		BaseBranch: state.Execution.BaseBranch,
+	})
+}
+
+// workspace resolves the loop's working-files view: the execution session's
+// worktree when the layer is active (open=true starts/resumes the session),
+// otherwise the embedded document workspace. Execution-layer failures are
+// returned as errors the caller turns into needs_human.
+func (s *Service) workspace(ctx context.Context, state *State, req *Requirement, open bool, now time.Time) (*wsStore, string, error) {
+	if req.Session == nil {
+		if !open || !s.execActive() {
+			return &wsStore{ctx: ctx, state: state, base: DefaultWorkspace}, DefaultWorkspace, nil
+		}
+		if state.Execution == nil {
+			return nil, "", errorf(409, "项目未绑定执行仓库，请先绑定仓库后推进需求")
+		}
+		if err := s.ensureBound(ctx, state); err != nil {
+			return nil, "", err
+		}
+		sess, err := s.Exec.Open(ctx, exec.Job{
+			Project:       s.branchProject(),
+			RequirementID: req.ID,
+			BaseBranch:    state.Execution.BaseBranch,
+			Prompt:        req.Title,
+		})
+		if err != nil {
+			return nil, "", fmt.Errorf("执行层开启会话失败：%w", err)
+		}
+		req.Session = &ExecSession{ID: sess.ID, Branch: sess.Branch, BaseSHA: sess.BaseSHA, Head: sess.Head, Sandbox: sess.Sandbox}
+		req.Timeline = append(req.Timeline, Event{At: now, Actor: "system", Action: "exec-open",
+			Detail: "已开启执行分支 " + sess.Branch + "（沙箱：" + sess.Sandbox + "）"})
+		fw, ok := s.Exec.(exec.FileWriter)
+		if !ok {
+			return nil, "", errorf(500, "执行层 %s 不支持文件写入", s.Exec.Name())
+		}
+		w := &wsStore{ctx: ctx, state: state, fw: fw, session: sess.ID, base: LayerWorkspace}
+		w.seed(now)
+		return w, LayerWorkspace, nil
+	}
+	// Resume an existing session (verification, healing or delivery).
+	if !s.execActive() {
+		return nil, "", errorf(409, "执行层已禁用，但需求仍有未交付的执行会话：%s", req.Session.Branch)
+	}
+	fw, ok := s.Exec.(exec.FileWriter)
+	if !ok {
+		return nil, "", errorf(500, "执行层 %s 不支持文件写入", s.Exec.Name())
+	}
+	return &wsStore{ctx: ctx, state: state, fw: fw, session: req.Session.ID, base: LayerWorkspace}, LayerWorkspace, nil
+}
+
+// blockRequirement parks a requirement on needs_human with the given
+// reason — execution-layer failures and merge conflicts are human
+// decisions, never silent successes (guardrails 2 and 3).
+func (s *Service) blockRequirement(req *Requirement, now time.Time, actor, reason string) {
+	req.Status = StatusNeedsHuman
+	req.BlockReason = reason
+	req.Timeline = append(req.Timeline, Event{At: now, Actor: actor, Action: "needs_human", Detail: reason})
+}
+
+// BindProject attaches the scoped project to an independent repository and
+// persists the binding in the project's state document.
+func (s *Service) BindProject(ctx context.Context, src exec.RepoSource, baseBranch, actor string) (*ExecutionConfig, error) {
+	if !s.execActive() {
+		return nil, errorf(400, "执行层未启用（AGENTTEAMS_SOLODEV_EXEC）")
+	}
+	base := strings.TrimSpace(baseBranch)
+	binding := exec.Binding{Project: s.branchProject(), Source: src, BaseBranch: base}
+	if err := s.Exec.BindProject(ctx, binding); err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) {
+			return nil, err
+		}
+		return nil, errorf(400, "绑定仓库失败：%v", err)
+	}
+	var cfg *ExecutionConfig
+	if _, err := s.mutate(ctx, func(state *State) error {
+		state.Execution = &ExecutionConfig{
+			Layer:      s.Exec.Name(),
+			Source:     RepoRef(src),
+			BaseBranch: base,
+		}
+		cfg = state.Execution
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	s.recordAudit(ctx, actor, "bind-project", s.branchProject(), "layer="+s.Exec.Name())
+	return cfg, nil
+}
+
+// Binding returns the persisted execution binding of the scoped project.
+func (s *Service) Binding(ctx context.Context) (*ExecutionConfig, error) {
+	state, err := s.Store.Load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return state.Execution, nil
 }
 
 func (s *Service) Step(ctx context.Context, id, actor string) (*Requirement, error) {
@@ -595,13 +770,19 @@ func (s *Service) Step(ctx context.Context, id, actor string) (*Requirement, err
 			req.Status = StatusPlanned
 			req.Timeline = append(req.Timeline, Event{At: now, Actor: actor, Action: "planned", Detail: "自动拆解为 4 个角色步骤"})
 		case StatusPlanned:
-			// Development step: write the core implementation, intentionally
-			// leaving UI wiring and test case to the verification/self-heal gate.
-			base := DefaultWorkspace
+			// Development step: open the execution session (branch +
+			// sandbox) when the layer is active, write the core
+			// implementation, intentionally leaving UI wiring and test
+			// case to the verification/self-heal gate.
+			w, base, werr := s.workspace(ctx, state, req, true, now)
+			if werr != nil {
+				s.blockRequirement(req, now, actor, werr.Error())
+				break
+			}
 			jsPath := base + "/validation.js"
-			js := appendLine(getWorkspaceFile(state, jsPath),
+			js := appendLine(w.get(jsPath),
 				fmt.Sprintf("function %s(input) { return !!input && String(input).trim().length > 0; }", req.FeatureKey))
-			setWorkspaceFile(state, jsPath, js)
+			w.set(jsPath, js)
 			req.Status = StatusWorking
 			req.Runs = append(req.Runs, Run{
 				Stage:  "working",
@@ -611,7 +792,12 @@ func (s *Service) Step(ctx context.Context, id, actor string) (*Requirement, err
 			})
 			req.Timeline = append(req.Timeline, Event{At: now, Actor: actor, Action: "working", Detail: "开发工程师完成核心实现"})
 		case StatusWorking:
-			checks := s.checkWorkspace(state, req)
+			w, _, werr := s.workspace(ctx, state, req, false, now)
+			if werr != nil {
+				s.blockRequirement(req, now, actor, werr.Error())
+				break
+			}
+			checks := s.checkWorkspace(w, req)
 			allOK := true
 			for _, c := range checks {
 				if !c.OK {
@@ -632,8 +818,8 @@ func (s *Service) Step(ctx context.Context, id, actor string) (*Requirement, err
 				break
 			}
 			req.HealAttempts++
-			fix := healWorkspace(state, req)
-			after := s.checkWorkspace(state, req)
+			fix := healWorkspace(w, req)
+			after := s.checkWorkspace(w, req)
 			healed := true
 			for _, c := range after {
 				if !c.OK {
@@ -656,6 +842,34 @@ func (s *Service) Step(ctx context.Context, id, actor string) (*Requirement, err
 			req.Status = StatusDelivered
 			req.Timeline = append(req.Timeline, Event{At: now, Actor: actor, Action: "delivered", Detail: "示例工程变更已交付，准备沉淀技能"})
 		case StatusDelivered:
+			// Merge the execution session back into the base branch when
+			// the layer owns the requirement's workspace; conflicts and
+			// layer failures turn into needs_human (guardrail 2 - a human
+			// decision, never a forced push or a silent success).
+			if req.Session != nil {
+				if !s.execActive() {
+					s.blockRequirement(req, now, actor, "执行层已禁用，但需求仍有未交付的执行会话："+req.Session.Branch)
+					break
+				}
+				if err := s.ensureBound(ctx, state); err != nil {
+					s.blockRequirement(req, now, actor, err.Error())
+					break
+				}
+				res, derr := s.Exec.Deliver(ctx, req.Session.ID, exec.DeliverOptions{
+					Message: fmt.Sprintf("solo-dev: %s (%s)", req.Title, req.ID),
+				})
+				if derr != nil {
+					if errors.Is(derr, exec.ErrMergeConflict) {
+						s.blockRequirement(req, now, actor, "合回基线存在冲突，需要人工决策："+req.Session.Branch)
+					} else {
+						s.blockRequirement(req, now, actor, "执行层交付失败："+derr.Error())
+					}
+					break
+				}
+				req.Session.Head = res.MergeCommit
+				req.Timeline = append(req.Timeline, Event{At: now, Actor: actor, Action: "merged",
+					Detail: fmt.Sprintf("分支 %s 已合回 %s（%s）", res.Branch, res.MergedInto, res.MergeCommit)})
+			}
 			s.distillSkill(ctx, state, req, now)
 			for _, name := range req.MatchedSkills {
 				if sk := findSkill(state, name); sk != nil {

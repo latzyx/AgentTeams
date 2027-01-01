@@ -213,7 +213,7 @@ type Layer interface {
     Enabled() bool
 
     // BindProject 把项目绑定到独立仓库与工作区归属（①）。
-    // Binding.Repo 引用 Repository CR（凭据按引用传递，不落盘）。
+    // Binding.Source 引用仓库来源（凭据按引用传递，不落盘）。
     BindProject(ctx context.Context, b Binding) error
     BindingOf(ctx context.Context, project string) (Binding, bool)
 
@@ -234,8 +234,8 @@ type Layer interface {
 }
 
 type Binding struct {
-    Project    string           // solo-dev 项目名
-    Repo       string           // Repository CR 名称
+    Project    string           // solo-dev 项目名（默认项目段位 "default"）
+    Source     RepoSource       // 仓库来源：remote URL / local-path / local-import / internal-bare（gitbroker 语义，凭据按引用）
     BaseBranch string           // 默认 "main"（gitbroker.DefaultBaseRef）
     Protected  []string         // 额外受保护分支
 }
@@ -268,14 +268,14 @@ var ErrMergeConflict = errors.New("exec layer: merge conflict")
 ### 12.3 交付与安全边界
 
 - 分支命名沿用 gitbroker 受保护分支机制，`main`/`master`/`release/*` 不可作执行分支；合回只允许 `--ff-only` 或显式 merge commit，禁止 force push（守护规则：不越权、不静默覆盖）。
-- 凭据只引用（Repository CR → credentials），执行层不存储、不回显凭据。
-- 沙箱会话归属项目（独立工作区挂载），会话结束清理 worktree；分支保留可追溯。
+- 凭据只引用（仓库来源 remote URL + authRef / Repository CR），执行层不存储、不回显凭据。
+- 沙箱会话归属项目（独立 worktree），交付或中止后清理 worktree；分支保留可追溯。镜像的 fetch refspec 已改写为 remote-tracking（`refs/remotes/origin/*`），后续拉取不会强推本地分支、不覆盖交付结果；基线对源仓库的同步为 best-effort fast-forward，分歧时交由合并冲突走 needs_human。
 - 冲突、沙箱启动失败、超时均转 `needs_human` 并给出原因；不假装成功。
 
-### 12.4 分期
+### 12.4 分期与实现状态
 
-| 期 | 内容 |
-|---|---|
-| P0 | `internal/solodev/exec` 接口 + 注册表 + embedded 默认实现（零行为变化）+ 状态文档扩展字段 + 单测 |
-| P1 | `git-sandbox` 实现：BindProject→EnsureMirror、Open→Prepare+沙箱启动（docker 后端）、Observe/Deliver（含 ff-only 合并）、Abort；API：`POST /solo-dev/projects/{project}/binding`、需求详情返回 `session` |
-| P2 | k8s/sandbox 后端变体；Deliver 可选改为开 PR / 评审流（复用任务评审卡） |
+| 期 | 内容 | 状态 |
+|---|---|---|
+| P0 | `internal/solodev/exec` 接口 + `FromEnv` 选型 + Embedded 默认实现（零行为变化）+ 状态文档扩展字段（`execution` / 需求级 `session`）+ 单测 | 已实现 |
+| P1 | `git-sandbox` 实现：BindProject→EnsureMirror（refspec 改写防覆盖）、Open→Prepare 建 `agentteams/solodev/<project>/<reqId>` 分支 worktree、Observe（含未提交文件）、Deliver（commit + ff-only/显式合并回基线，冲突 `ErrMergeConflict`）、Abort；执行环境为独立 worktree（会话态按分支名确定性解析，控制器重启可续）；API：`POST/GET /solo-dev/projects/{project}/binding` 与默认项目 `/solo-dev/binding`；引擎只依赖 Layer/FileWriter 接口，失败与冲突转 needs_human；测试：exec 包真实 git 生命周期/冲突/幂等、引擎级 fake 层六场景、server 层真实 mux + 鉴权 + git 端到端 | 已实现 |
+| P2 | 容器化沙箱后端（docker/k8s/sandbox worker 挂载 worktree，`Job.Runtime` 生效）、Deliver 可选改为开 PR / 评审流、Repository CR 名称作为绑定来源、Dashboard 会话/变更视图 | 待实现 |

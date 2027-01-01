@@ -2,11 +2,14 @@ package server
 
 import (
 	"context"
+	"log"
 	"net/http"
+	"os"
 
 	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/audit"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/solodev"
+	solodevexec "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/solodev/exec"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -21,7 +24,17 @@ func registerSoloDevRoutes(
 	if deps.OSS != nil {
 		store = &solodev.OSSStore{OSS: deps.OSS}
 	}
+	// Pluggable execution layer (docs/design/solo-dev-team.zh-CN.md §12):
+	// AGENTTEAMS_SOLODEV_EXEC=git-sandbox enables per-project repositories
+	// with branch + worktree execution and merge-back delivery. Unset /
+	// "embedded" / "off" (or a misconfigured value) keep the embedded
+	// in-document workspace — the loop's original behavior.
+	execLayer, execErr := solodevexec.FromEnv(os.Getenv(solodevexec.EnvName), os.Getenv(solodevexec.EnvRoot))
+	if execErr != nil {
+		log.Printf("[solo-dev] execution layer disabled, falling back to embedded: %v", execErr)
+	}
 	svc := solodev.NewService(store, solodev.DefaultTeam, audit.NewClient(deps.OSS))
+	svc.Exec = execLayer
 	if deps.Client != nil {
 		svc.TeamExists = func(ctx context.Context, name string) bool {
 			var team v1beta1.Team
@@ -48,6 +61,9 @@ func registerSoloDevRoutes(
 	mux.Handle("GET /api/v1/enterprise/solo-dev/learning", route(h.Learning))
 	mux.Handle("GET /api/v1/enterprise/solo-dev/workspace", route(h.Workspace))
 	mux.Handle("POST /api/v1/enterprise/solo-dev/demo", route(h.Demo))
+	// Repository binding of the default project (execution layer §12).
+	mux.Handle("POST /api/v1/enterprise/solo-dev/binding", route(h.BindProject))
+	mux.Handle("GET /api/v1/enterprise/solo-dev/binding", route(h.Binding))
 
 	// Per-project routes: same surface scoped to {project} (each project
 	// keeps its own state document, requirement pool and skill layer).
@@ -67,4 +83,6 @@ func registerSoloDevRoutes(
 	g("GET", "/learning", h.Learning)
 	g("GET", "/workspace", h.Workspace)
 	g("POST", "/demo", h.Demo)
+	g("POST", "/binding", h.BindProject)
+	g("GET", "/binding", h.Binding)
 }
