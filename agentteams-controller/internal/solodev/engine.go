@@ -20,22 +20,22 @@ import (
 var sprintf = fmt.Sprintf
 
 type Service struct {
-	Store     Store
-	Team      string
+	Store Store
+	Team  string
 	// Project scopes the service to one solo-dev project ("", the zero
 	// value, is the legacy default project). Requirements, run state,
 	// learning records, skills and workspace all live in that project's
 	// own state document; skill distillation targets the project's team
 	// layer when a Team CR with the project name exists.
-	Project   string
+	Project string
 	// Exec is the pluggable execution layer (branch + sandbox, §12 of the
 	// design doc). nil or disabled = embedded in-document workspace.
-	Exec      exec.Layer
+	Exec exec.Layer
 	// Refiner is the optional skill-refinement auto-proposer (§13, env
 	// AGENTTEAMS_SOLODEV_REFINE_ADAPTER). nil keeps proposals manual.
-	Refiner   RefineProposer
-	Audit     *audit.Client
-	Now       func() time.Time
+	Refiner    RefineProposer
+	Audit      *audit.Client
+	Now        func() time.Time
 	TeamExists func(ctx context.Context, team string) bool
 }
 
@@ -980,6 +980,7 @@ func (s *Service) distillSkill(ctx context.Context, state *State, req *Requireme
 			Version:     1,
 			Path:        s.skillPath(ctx, state.Team, cat.Name),
 			Description: fmt.Sprintf("处理「%s」类需求的标准流程，来自一人开发团队闭环沉淀。", cat.Tags[0]),
+			Cue:         cueFromTags(cat.Tags),
 			Tags:        cat.Tags,
 			Steps:       cat.Steps,
 			CreatedAt:   now,
@@ -987,14 +988,41 @@ func (s *Service) distillSkill(ctx context.Context, state *State, req *Requireme
 		}
 		state.Skills = append(state.Skills, sk)
 	} else {
+		// Legacy skills distilled before the cue field keep working; the
+		// derived cue fills in on the next distill without overwriting a
+		// manually set one.
+		if sk.Cue == "" {
+			sk.Cue = cueFromTags(cat.Tags)
+		}
 		sk.UpdatedAt = now
 		sk.Path = s.skillPath(ctx, state.Team, sk.Name)
+	}
+	// Harness²-style evidence-backed lessons (design doc §13, S1): this
+	// requirement's self-heal records bake into the skill with provenance,
+	// so a distilled SKILL.md shows the execution evidence, not bare claims.
+	for _, ev := range req.Timeline {
+		if ev.Action != "self-heal" || strings.TrimSpace(ev.Detail) == "" {
+			continue
+		}
+		lesson := fmt.Sprintf("%s（证据：需求 %s 自修记录）", ev.Detail, req.ID)
+		if !containsString(sk.Lessons, lesson) {
+			sk.Lessons = append(sk.Lessons, lesson)
+		}
 	}
 	content := RenderSkill(state.Team, sk)
 	setWorkspaceFile(state, sk.Path, content)
 	if s.Store != nil {
 		_ = s.Store.WriteSkill(ctx, s.writeScope(ctx, state.Team), sk.Name, content)
 	}
+}
+
+// cueFromTags derives the Harness²-style applicability cue from the
+// requirement classification tags: when this skill applies.
+func cueFromTags(tags []string) string {
+	if len(tags) == 0 {
+		return ""
+	}
+	return "当需求涉及「" + strings.Join(tags, "、") + "」时"
 }
 
 func (s *Service) writeScope(ctx context.Context, team string) string {
@@ -1058,8 +1086,11 @@ func (s *Service) Feedback(ctx context.Context, id string, in FeedbackInput) (*L
 		skillName := req.SkillName
 		if apply {
 			sk := findSkill(state, skillName)
-			if sk != nil && !containsString(sk.Lessons, summary) {
-				sk.Lessons = append(sk.Lessons, summary)
+			// The lesson lands with its evidence provenance (Harness² S1):
+			// which requirement, what kind of feedback, how strong.
+			lesson := fmt.Sprintf("%s（证据：需求 %s 用户反馈 %d/5）", summary, req.ID, in.Rating)
+			if sk != nil && !containsString(sk.Lessons, lesson) {
+				sk.Lessons = append(sk.Lessons, lesson)
 				sk.Version++
 				sk.UpdatedAt = now
 				sk.Path = s.skillPath(ctx, state.Team, sk.Name)

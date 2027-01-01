@@ -68,12 +68,25 @@ func TestClosedLoopDistillsSkillAndReusesWithLearning(t *testing.T) {
 		t.Fatal("expected corrective feedback to be applied to skill")
 	}
 	skills, _ = svc.Skills(ctx)
-	if skills[0].Version != 2 || len(skills[0].Lessons) != 1 {
-		t.Fatalf("expected skill v2 with lesson, got v%d lessons=%v", skills[0].Version, skills[0].Lessons)
+	if skills[0].Version != 2 || len(skills[0].Lessons) != 2 {
+		t.Fatalf("expected skill v2 with self-heal + feedback lessons, got v%d lessons=%v",
+			skills[0].Version, skills[0].Lessons)
+	}
+	// Harness²-style provenance: each lesson carries its execution evidence.
+	if !strings.Contains(skills[0].Lessons[0], "自修记录（证据：需求 ") &&
+		!strings.Contains(skills[0].Lessons[0], "（证据：需求 "+first.ID) {
+		t.Fatalf("self-heal lesson missing evidence provenance: %q", skills[0].Lessons[0])
+	}
+	if !strings.Contains(skills[0].Lessons[1], "用户反馈 2/5") {
+		t.Fatalf("feedback lesson missing evidence provenance: %q", skills[0].Lessons[1])
+	}
+	if skills[0].Cue == "" || !strings.Contains(skills[0].Cue, "表单") {
+		t.Fatalf("derived cue missing: %q", skills[0].Cue)
 	}
 	content = getWorkspaceFile(mustState(t, svc), skills[0].Path)
-	if !strings.Contains(content, "经验教训") || !strings.Contains(content, "定位到字段") {
-		t.Fatalf("lesson not written back to SKILL.md: %s", content)
+	if !strings.Contains(content, "经验教训") || !strings.Contains(content, "定位到字段") ||
+		!strings.Contains(content, "适用线索（cue）") {
+		t.Fatalf("lesson/cue not written back to SKILL.md: %s", content)
 	}
 
 	second, err := svc.CreateRequirement(ctx, RequirementInput{

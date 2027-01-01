@@ -244,8 +244,16 @@ func TestRefineAdoptionCreatesMissingSkill(t *testing.T) {
 	if sk == nil {
 		t.Fatal("adoption must create the missing skill")
 	}
-	if len(sk.Lessons) == 0 || !strings.Contains(sk.Lessons[0], "字段编码") {
-		t.Fatalf("skill lessons: %+v", sk.Lessons)
+	// The adopted refine lesson carries its provenance; the probe runs also
+	// baked their own self-heal lessons in, so scan rather than index.
+	found := false
+	for _, l := range sk.Lessons {
+		if strings.Contains(l, "字段编码") && strings.Contains(l, "精炼实验") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("adopted refine lesson missing: %+v", sk.Lessons)
 	}
 }
 
