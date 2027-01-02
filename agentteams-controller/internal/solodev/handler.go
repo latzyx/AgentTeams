@@ -13,10 +13,16 @@ import (
 )
 
 type Handler struct {
+	Config ConfigStore
+	// Env holds the process environment captured at startup: the fallback
+	// layer of the stored > env > default precedence chain.
+	Env EnvDefaults
 	Service *Service
 }
 
-func NewHandler(svc *Service) *Handler { return &Handler{Service: svc} }
+func NewHandler(svc *Service) *Handler {
+	return &Handler{Service: svc, Env: EnvDefaultsFromOS()}
+}
 
 // projectFromRequest resolves the solo-dev project for a request: the
 // {project} path value when the route carries one, otherwise the

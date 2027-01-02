@@ -463,3 +463,62 @@ func init() { exec.RegisterAdapter("codex", New) }
 - [x] 适配器骨架（§14.2）与验收清单（§14.3）
 - [ ] codex 适配器实现（Harness 仓库）
 - [ ] §7 真实环境验收（需 codex CLI/镜像与模型凭据）
+
+## 15. 运行配置后台可维护（g-agentteams#578）
+
+此前执行层与精炼提案器只能靠环境变量（`AGENTTEAMS_SOLODEV_EXEC`、`AGENTTEAMS_SOLODEV_EXEC_ROOT`、`AGENTTEAMS_SOLODEV_EXEC_RUNTIME`、`AGENTTEAMS_SOLODEV_EXEC_ADAPTER`、`AGENTTEAMS_SOLODEV_REFINE_ADAPTER`）配置，改一次要重建容器。本节把这组配置搬到后台（Dashboard 可维护），语义：
+
+- **优先级**：后台已保存的配置 > 环境变量 > 内置默认值；字段留空即清除覆盖、回落到环境变量。什么都不存 = 与历史行为逐字节一致（零变化）。
+- **持久化**：部署级全局文档 `enterprise/solo-dev-config.json`（条件写 + 有界重试，冲突 409；无对象存储时退化为内存存储，重启即失）。该键在 `enterprise/solo-dev/` 项目根之外，不会出现在项目列表里。
+- **热生效**：PUT 保存后立即重建执行层与提案器并替换运行中的服务（无需重启 Controller）。切换对后续请求生效；切换时刻已在进行中的操作沿用其捕获的层对象，层失败/层被移除一律走既有 `needs_human` 路径（守护规则 3，绝不静默成功）。项目绑定无需重做：引擎的 `ensureBound` 会从状态文档持久化的 `ExecutionConfig` 自动重建层内绑定（与控制器重启后的恢复同一语义）。
+- **响亮降级**：不可行的组合（git-sandbox 缺根目录、harness 无适配器/适配器未注册/harness 用于非 git 层、提案器未注册）在启动日志与 API 响应的 `warnings` 中明示，并回落到安全默认（embedded / builtin / 人工提案）。完全非法的枚举值在 PUT 时直接 400。
+
+### 15.1 API 契约（企业鉴权链，读写均限管理员——含部署形态信息）
+
+`GET /api/v1/enterprise/solo-dev/config`（未登录 401，非管理员 403）：
+
+```json
+{
+  "config": {                        // 后台已保存的配置；未保存过则字段全空
+    "execLayer": "git-sandbox",      // embedded | git-sandbox | off（空=跟随环境）
+    "execRoot":  "C:/solodev-rt",    // git-sandbox 镜像/worktree 根目录
+    "execRuntime": "builtin",        // builtin | harness
+    "execAdapter": "",               // harness 适配器名
+    "refineAdapter": "",             // 精炼提案器名
+    "updatedAt": "2027-01-02T01:23:45Z",
+    "updatedBy": "admin"
+  },
+  "effective": {                     // 实际生效值（解析后）
+    "execLayer": "git-sandbox", "execRuntime": "builtin",
+    "sources": {                     // 每个字段的来源：stored | env | default
+      "execLayer": "stored", "execRoot": "stored", "execRuntime": "default",
+      "execAdapter": "default", "refineAdapter": "default"
+    },
+    "warnings": []
+  },
+  "registered": {                    // 供前端下拉框
+    "execAdapters": [],              // exec.RegisterAdapter 已注册的适配器
+    "refineProposers": []            // RegisterRefineProposer 已注册的提案器
+  },
+  "envNames": {                      // 各字段回落的环境变量名
+    "execLayer": "AGENTTEAMS_SOLODEV_EXEC",
+    "execRoot": "AGENTTEAMS_SOLODEV_EXEC_ROOT",
+    "execRuntime": "AGENTTEAMS_SOLODEV_EXEC_RUNTIME",
+    "execAdapter": "AGENTTEAMS_SOLODEV_EXEC_ADAPTER",
+    "refineAdapter": "AGENTTEAMS_SOLODEV_REFINE_ADAPTER"
+  }
+}
+```
+
+`PUT /api/v1/enterprise/solo-dev/config`：请求体只含五个配置字段（`DisallowUnknownFields`，未知字段 400）；`updatedAt/updatedBy` 由服务端盖章。校验规则：`execLayer ∈ embedded|git-sandbox|off`、`execRuntime ∈ builtin|harness`、git-sandbox 必须给出 `execRoot`（或环境已提供）。成功返回与 GET 相同结构的视图（含降级 warnings）。并发保存 409；审计动作 `solo_dev_config_update`。
+
+### 15.2 前端对接要点
+
+- 一人团队页（或后台设置页）新增「运行配置」面板：先 GET 渲染，`effective.sources` 标注每个字段是「后台已配置 / 环境变量 / 默认」，`registered` 提供适配器/提案器下拉，`effective.warnings` 以醒目条展示。
+- PUT 成功后用响应直接刷新面板；409 提示「刷新后重试」。
+- `execRuntime=harness` 需先有已注册适配器（`registered.execAdapters` 非空）；否则提交会成功但 effective 回落 builtin 并给出 warning——UI 应在提交前提示。
+
+### 15.3 测试覆盖
+
+- 单测（`internal/solodev/config_test.go`）：优先级链、响亮降级矩阵（层不匹配/缺适配器名/未注册/缺根目录）、BuildLayer 选型、ApplyRuntime 热切换（层与提案器替换、off 双摘除）、输入校验、配置存储回路（内存 + OSS 条件写、键不在项目根）。
+- 路由级（`internal/server/solodev_config_routes_test.go`）：真实 mux + 鉴权链端到端——管理员门、默认视图、400 校验矩阵、保存后 `sources=stored`、热生效（binding 端点从「执行层未启用」变为进入真实绑定流程）。

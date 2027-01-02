@@ -4,12 +4,10 @@ import (
 	"context"
 	"log"
 	"net/http"
-	"os"
 
 	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/audit"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/solodev"
-	solodevexec "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/solodev/exec"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -24,51 +22,43 @@ func registerSoloDevRoutes(
 	if deps.OSS != nil {
 		store = &solodev.OSSStore{OSS: deps.OSS}
 	}
-	// Pluggable execution layer (docs/design/solo-dev-team.zh-CN.md §12):
-	// AGENTTEAMS_SOLODEV_EXEC=git-sandbox enables per-project repositories
-	// with branch + worktree execution and merge-back delivery. Unset /
-	// "embedded" / "off" (or a misconfigured value) keep the embedded
-	// in-document workspace — the loop's original behavior.
-	execLayer, execErr := solodevexec.FromEnv(os.Getenv(solodevexec.EnvName), os.Getenv(solodevexec.EnvRoot))
+	// Pluggable execution layer (docs/design/solo-dev-team.zh-CN.md §12),
+	// now maintained from the dashboard backend (§15): stored
+	// configuration wins over the environment, the environment wins over
+	// built-in defaults. Nothing stored keeps the historical env-only
+	// behavior byte for byte. An infeasible selection degrades loudly to
+	// the embedded workspace — never a silent misconfiguration.
+	var cfgStore solodev.ConfigStore = nil
+	if deps.OSS != nil {
+		cfgStore = solodev.NewOSSConfigStore(deps.OSS)
+	} else {
+		cfgStore = solodev.NewMemoryConfigStore()
+	}
+	env := solodev.EnvDefaultsFromOS()
+	var stored solodev.RuntimeConfig
+	if cfg, err := cfgStore.LoadConfig(context.Background()); err != nil {
+		log.Printf("[solo-dev] runtime configuration unreadable, following environment only: %v", err)
+	} else {
+		stored = cfg
+	}
+	eff := solodev.ResolveEffective(stored, env)
+	for _, warn := range eff.Warnings {
+		log.Printf("[solo-dev] %s", warn)
+	}
+	execLayer, execErr := solodev.BuildLayer(eff)
 	if execErr != nil {
 		log.Printf("[solo-dev] execution layer disabled, falling back to embedded: %v", execErr)
-	}
-	// Harness adapter slot (§12.5): AGENTTEAMS_SOLODEV_EXEC_RUNTIME=harness
-	// hands development to a registered HarnessAdapter (from its own
-	// Harness repo) while the git layer keeps owning branches and
-	// merge-back. Core ships no adapter — an unregistered or unset adapter
-	// degrades to the built-in deterministic executor.
-	if execLayer != nil {
-		if gs, ok := execLayer.(*solodevexec.GitSandbox); ok {
-			switch os.Getenv(solodevexec.EnvRuntime) {
-			case solodevexec.RuntimeHarness:
-				name := os.Getenv(solodevexec.EnvAdapter)
-				if name == "" {
-					log.Printf("[solo-dev] harness runtime requested but %s is empty; staying with builtin executor", solodevexec.EnvAdapter)
-					break
-				}
-				if adapter := solodevexec.Adapter(name); adapter != nil {
-					gs.SetHarness(adapter, true)
-				} else {
-					log.Printf("[solo-dev] harness adapter %q not registered; staying with builtin executor", name)
-				}
-			case "", solodevexec.RuntimeBuiltin:
-				// Built-in deterministic executor (default).
-			default:
-				log.Printf("[solo-dev] unknown %s value %q; staying with builtin executor", solodevexec.EnvRuntime, os.Getenv(solodevexec.EnvRuntime))
-			}
-		}
 	}
 	svc := solodev.NewService(store, solodev.DefaultTeam, audit.NewClient(deps.OSS))
 	svc.Exec = execLayer
 	// Skill-refinement auto-proposer (design doc §13): Core ships none —
-	// an unset or unregistered AGENTTEAMS_SOLODEV_REFINE_ADAPTER keeps
-	// proposals manual through the refine API.
-	if name := os.Getenv(solodev.EnvRefineAdapter); name != "" {
-		if refiner := solodev.RefineProposerByName(name); refiner != nil {
+	// an unset or unregistered adapter keeps proposals manual through the
+	// refine API.
+	if eff.RefineAdapter != "" {
+		if refiner := solodev.RefineProposerByName(eff.RefineAdapter); refiner != nil {
 			svc.Refiner = refiner
 		} else {
-			log.Printf("[solo-dev] refine proposer %q not registered; proposals stay manual", name)
+			log.Printf("[solo-dev] refine proposer %q not registered; proposals stay manual", eff.RefineAdapter)
 		}
 	}
 	if deps.Client != nil {
@@ -78,6 +68,8 @@ func registerSoloDevRoutes(
 		}
 	}
 	h := solodev.NewHandler(svc)
+	h.Config = cfgStore
+	h.Env = env
 	route := func(next http.HandlerFunc) http.Handler {
 		return enterpriseRoute(false, next)
 	}
@@ -108,6 +100,11 @@ func registerSoloDevRoutes(
 	mux.Handle("POST /api/v1/enterprise/solo-dev/refine/{id}/proposal", route(h.RefineProposal))
 	mux.Handle("POST /api/v1/enterprise/solo-dev/refine/{id}/probe", route(h.RefineProbe))
 	mux.Handle("POST /api/v1/enterprise/solo-dev/refine/{id}/review", route(h.RefineReview))
+	// Runtime configuration maintenance (§15): dashboard-editable execution
+	// layer / harness / refine settings, stored > env > default. Admin-only
+	// — the payload carries deployment shape, and PUT hot-applies the layer.
+	mux.Handle("GET /api/v1/enterprise/solo-dev/config", route(h.ConfigGet))
+	mux.Handle("PUT /api/v1/enterprise/solo-dev/config", route(h.ConfigPut))
 
 	// Per-project routes: same surface scoped to {project} (each project
 	// keeps its own state document, requirement pool and skill layer).
