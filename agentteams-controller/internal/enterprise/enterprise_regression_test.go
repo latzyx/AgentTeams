@@ -163,6 +163,12 @@ func (s *countingStore) Load(ctx context.Context) (*State, error) {
 	return s.inner.Load(ctx)
 }
 
+// Version validation is metadata-only: the regression still checks that warm
+// requests do not download the full state on each call.
+func (s *countingStore) Version(ctx context.Context) (string, error) {
+	return s.inner.(versionedStore).Version(ctx)
+}
+
 func (s *countingStore) Save(ctx context.Context, state *State) error {
 	return s.inner.Save(ctx, state)
 }

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
@@ -586,9 +587,9 @@ func (s *Service) findTarget(ctx context.Context, state *State, name string) (Ta
 
 // ---------- Chat completions ----------
 
-// acquireEndpointSlot reserves one concurrency slot for this Service and
-// tracks the in-flight request for autoscale reporting. Semaphores are scoped
-// to the Service instance so tests and multiple Services do not share state.
+// acquireEndpointSlot tracks in-flight requests on this Service instance;
+// a local limit change must not forget requests already admitted. Unified
+// quotas separately enforce configured shared policy limits.
 func (s *Service) acquireEndpointSlot(name string, limit int) (func(), bool) {
 	if limit < 1 {
 		limit = 1
@@ -598,24 +599,27 @@ func (s *Service) acquireEndpointSlot(name string, limit int) (func(), bool) {
 	}
 	s.semMu.Lock()
 	if s.semMap == nil {
-		s.semMap = map[string]chan struct{}{}
+		s.semMap = map[string]int{}
 	}
-	ch := s.semMap[name]
-	if ch == nil || cap(ch) != limit {
-		ch = make(chan struct{}, limit)
-		s.semMap[name] = ch
-	}
-	s.semMu.Unlock()
-	select {
-	case ch <- struct{}{}:
-		s.activeRequests.Add(1)
-		return func() {
-			s.activeRequests.Add(-1)
-			<-ch
-		}, true
-	default:
+	if s.semMap[name] >= limit {
+		s.semMu.Unlock()
 		return nil, false
 	}
+	s.semMap[name]++
+	s.activeRequests.Add(1)
+	s.semMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.semMu.Lock()
+			s.semMap[name]--
+			if s.semMap[name] == 0 {
+				delete(s.semMap, name)
+			}
+			s.activeRequests.Add(-1)
+			s.semMu.Unlock()
+		})
+	}, true
 }
 
 // ChatCompletions serves POST /endpoints/{name}/v1/chat/completions.

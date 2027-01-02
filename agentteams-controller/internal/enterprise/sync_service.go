@@ -76,7 +76,12 @@ func (s *Service) GetSyncSource(ctx context.Context, id string) (*SyncSourceView
 
 // CreateSyncSource creates a configured sync source. Credential values are
 // stored in SecretStore and never returned or written to the state document.
-func (s *Service) CreateSyncSource(ctx context.Context, input SyncSourceInput) (*SyncSourceView, error) {
+func (s *Service) CreateSyncSource(ctx context.Context, input SyncSourceInput) (_ *SyncSourceView, outErr error) {
+	owner, err := s.acquireSyncGuard(ctx, "source-create")
+	if err != nil {
+		return nil, err
+	}
+	defer s.completeSyncGuard(ctx, owner, &outErr)
 	id := strings.TrimSpace(input.ID)
 	if id == "" {
 		id = "src-" + randomHexID(6)
@@ -110,16 +115,22 @@ func (s *Service) CreateSyncSource(ctx context.Context, input SyncSourceInput) (
 	if err != nil {
 		return nil, err
 	}
+	if err := checkSyncOwner(state, owner); err != nil {
+		return nil, err
+	}
 	if state.SyncSources == nil {
 		state.SyncSources = map[string]*SyncSource{}
 	}
 	if state.SyncSources[id] != nil {
 		return nil, errorf(http.StatusConflict, "同步源已存在")
 	}
+	state.SyncSources[id] = cloneSyncSource(src)
+	if err := checkStateCapacity(state); err != nil {
+		return nil, err
+	}
 	if err := s.storeSyncCredentials(ctx, id, creds); err != nil {
 		return nil, errorf(http.StatusInternalServerError, "保存同步源凭据失败：%v", err)
 	}
-	state.SyncSources[id] = cloneSyncSource(src)
 	if err := s.saveState(ctx, state); err != nil {
 		return nil, err
 	}
@@ -129,7 +140,12 @@ func (s *Service) CreateSyncSource(ctx context.Context, input SyncSourceInput) (
 
 // UpdateSyncSource updates an existing source. Credentials merge with the
 // stored values (omitted keep, empty deletes, "***" keeps).
-func (s *Service) UpdateSyncSource(ctx context.Context, id string, input SyncSourceInput) (*SyncSourceView, error) {
+func (s *Service) UpdateSyncSource(ctx context.Context, id string, input SyncSourceInput) (_ *SyncSourceView, outErr error) {
+	owner, err := s.acquireSyncGuard(ctx, "source-update")
+	if err != nil {
+		return nil, err
+	}
+	defer s.completeSyncGuard(ctx, owner, &outErr)
 	if !syncSourceIDRegexp.MatchString(id) {
 		return nil, errorf(http.StatusBadRequest, "同步源 ID 无效")
 	}
@@ -137,6 +153,9 @@ func (s *Service) UpdateSyncSource(ctx context.Context, id string, input SyncSou
 	defer s.stateMu.Unlock()
 	state, err := s.store.Load(ctx)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkSyncOwner(state, owner); err != nil {
 		return nil, err
 	}
 	existing := state.SyncSources[id]
@@ -184,10 +203,13 @@ func (s *Service) UpdateSyncSource(ctx context.Context, id string, input SyncSou
 	}
 	updated.CredentialFields = syncCredentialFields(creds)
 
+	state.SyncSources[id] = cloneSyncSource(updated)
+	if err := checkStateCapacity(state); err != nil {
+		return nil, err
+	}
 	if err := s.storeSyncCredentials(ctx, id, creds); err != nil {
 		return nil, errorf(http.StatusInternalServerError, "保存同步源凭据失败：%v", err)
 	}
-	state.SyncSources[id] = cloneSyncSource(updated)
 	if err := s.saveState(ctx, state); err != nil {
 		return nil, err
 	}
@@ -198,7 +220,12 @@ func (s *Service) UpdateSyncSource(ctx context.Context, id string, input SyncSou
 // DeleteSyncSource removes a source configuration and its stored credentials.
 // Already-synced departments and members are left in place; a subsequent sync
 // of another source or the legacy organization sync reconciles them.
-func (s *Service) DeleteSyncSource(ctx context.Context, id, revision string) error {
+func (s *Service) DeleteSyncSource(ctx context.Context, id, revision string) (outErr error) {
+	owner, err := s.acquireSyncGuard(ctx, "source-delete")
+	if err != nil {
+		return err
+	}
+	defer s.completeSyncGuard(ctx, owner, &outErr)
 	if !syncSourceIDRegexp.MatchString(id) {
 		return errorf(http.StatusBadRequest, "同步源 ID 无效")
 	}
@@ -206,6 +233,9 @@ func (s *Service) DeleteSyncSource(ctx context.Context, id, revision string) err
 	defer s.stateMu.Unlock()
 	state, err := s.store.Load(ctx)
 	if err != nil {
+		return err
+	}
+	if err := checkSyncOwner(state, owner); err != nil {
 		return err
 	}
 	existing := state.SyncSources[id]
@@ -529,15 +559,23 @@ func appendSyncRun(state *State, run SyncRun) {
 // RunSyncSource fetches the configured source and applies the resulting
 // directory to the enterprise organization. With dryRun it only computes and
 // returns the diff (status "preview") without writing state or Human CRs.
-func (s *Service) RunSyncSource(ctx context.Context, id, trigger, actor string, dryRun bool) (*SyncRun, error) {
+func (s *Service) RunSyncSource(ctx context.Context, id, trigger, actor string, dryRun bool) (_ *SyncRun, outErr error) {
 	if !syncSourceIDRegexp.MatchString(id) {
 		return nil, errorf(http.StatusBadRequest, "同步源 ID 无效")
 	}
 	if strings.TrimSpace(trigger) == "" {
 		trigger = SyncTriggerManual
 	}
-	s.syncMu.Lock()
-	defer s.syncMu.Unlock()
+	var owner string
+	attempted := false
+	if !dryRun {
+		var err error
+		owner, err = s.acquireSyncGuard(ctx, "source-sync")
+		if err != nil {
+			return nil, err
+		}
+		defer s.finishIdentitySync(ctx, owner, &attempted, &outErr)
+	}
 
 	snapshot, err := s.store.Load(ctx)
 	if err != nil {
@@ -610,7 +648,48 @@ func (s *Service) RunSyncSource(ctx context.Context, id, trigger, actor string, 
 		s.stateMu.Unlock()
 		return recordFailure(errorf(http.StatusConflict, "同步源配置已变化，请重新执行"))
 	}
+	if !dryRun {
+		if err := checkSyncOwner(state, owner); err != nil {
+			s.stateMu.Unlock()
+			return recordFailure(err)
+		}
+	}
 	plan := computeSyncPlan(state, latest, dir)
+	if !dryRun {
+		proposed := cloneState(state)
+		proposed.Departments = plan.departments
+		proposed.Members = append([]Member(nil), plan.members...)
+		for i := range proposed.Members {
+			if proposed.Members[i].SourceID != id {
+				continue
+			}
+			if proposed.Members[i].Active {
+				proposed.Members[i].Phase = "Active"
+			} else {
+				proposed.Members[i].Phase = "Suspended"
+			}
+		}
+		if proposed.SyncDepartmentIDs == nil {
+			proposed.SyncDepartmentIDs = map[string]map[string]int{}
+		}
+		proposed.SyncDepartmentIDs[id] = plan.mapping
+		future := *run
+		future.Status = SyncStatusSucceeded
+		future.FinishedAt = time.Now().UTC().Format(time.RFC3339)
+		future.DurationMs = 99999999999999 // reserve room for a large duration
+		future.Departments = plan.departmentsCount
+		future.Members = plan.membersCount
+		future.Diff = plan.diff
+		proposed.SyncedAt = future.FinishedAt
+		futureSource := proposed.SyncSources[id]
+		futureSource.LastAttemptAt, futureSource.LastRunAt = run.StartedAt, future.FinishedAt
+		futureSource.LastStatus, futureSource.LastError = SyncStatusSucceeded, ""
+		appendSyncRun(proposed, future)
+		if err := checkStateCapacity(proposed); err != nil {
+			s.stateMu.Unlock()
+			return recordFailure(err)
+		}
+	}
 	s.stateMu.Unlock()
 
 	if dryRun {
@@ -628,6 +707,7 @@ func (s *Service) RunSyncSource(ctx context.Context, id, trigger, actor string, 
 	if len(plan.changes) > 0 && s.client == nil {
 		return recordFailure(errorf(http.StatusServiceUnavailable, "集群客户端不可用"))
 	}
+	attempted = len(plan.changes) > 0
 	for _, change := range plan.changes {
 		m := change.After
 		if !m.Active {
@@ -642,7 +722,9 @@ func (s *Service) RunSyncSource(ctx context.Context, id, trigger, actor string, 
 	}
 	for _, change := range plan.changes {
 		if !change.After.Active && change.After.Human != "" {
-			s.revokeSessionsForUser(change.After.Human)
+			if err := s.revokeSessionsForUser(ctx, change.After.Human); err != nil {
+				return recordFailure(errorf(http.StatusServiceUnavailable, "停用会话失败：%v", err))
+			}
 		}
 	}
 	for i := range plan.members {
@@ -668,6 +750,9 @@ func (s *Service) RunSyncSource(ctx context.Context, id, trigger, actor string, 
 	defer s.stateMu.Unlock()
 	state, err = s.store.Load(ctx)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkSyncOwner(state, owner); err != nil {
 		return nil, err
 	}
 	latest = state.SyncSources[id]
@@ -787,6 +872,9 @@ func (s *Service) claimSyncSourceAttempt(ctx context.Context, id string, now tim
 	defer s.stateMu.Unlock()
 	state, err := s.store.Load(ctx)
 	if err != nil {
+		return false
+	}
+	if state.SyncOperation != nil {
 		return false
 	}
 	src := state.SyncSources[id]

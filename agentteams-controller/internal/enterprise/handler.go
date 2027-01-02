@@ -272,7 +272,12 @@ func (h *Handler) Me(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
-	if !h.svc.Logout(bearer(r)) {
+	revoked, err := h.svc.LogoutContext(r.Context(), bearer(r))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if !revoked {
 		writeErr(w, errorf(http.StatusUnauthorized, "企业会话已失效"))
 		return
 	}
@@ -540,7 +545,12 @@ func (h *Handler) Sessions(w http.ResponseWriter, r *http.Request) {
 	if _, ok := h.requireAdmin(w, r); !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, h.svc.ListSessions())
+	sessions, err := h.svc.ListSessionsContext(r.Context())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sessions)
 }
 
 func (h *Handler) DeleteSession(w http.ResponseWriter, r *http.Request) {
@@ -553,7 +563,12 @@ func (h *Handler) DeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errorf(http.StatusBadRequest, "会话编号无效"))
 		return
 	}
-	if !h.svc.RevokeSession(id) {
+	revoked, err := h.svc.RevokeSessionContext(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if !revoked {
 		writeErr(w, errorf(http.StatusNotFound, "会话不存在"))
 		return
 	}

@@ -300,3 +300,12 @@ IM 同步源：`kind:"im"`。企业微信 `provider:"wecom"` 凭据 `corpId`/`co
 排查时先查看 Controller 审计中的 `wecom_login_denied`、`organization_sync_blocked`、`organization_sync_partial`、`endpoint_*`、`mcp_*`、`enterprise_agent_share_*` 和 `enterprise_sync_source_*`。同步失败先检查企微可见范围、可信 IP、应用 Secret 及 Matrix AppService 状态；多源同步失败可在 `GET /sync-sources/{id}` 的 `lastError` 和 `GET /sync-sources/{id}/runs` 中查看具体错误。登录回来提示请求无效时，检查回调源、HTTPS、Cookie、代理访问路径和系统时间。
 
 企业状态保存在本实例命名空间内带 `agentteams.io/enterprise-record` 标签的 Secret 和 Human 资源中。系统调用密钥和会话令牌仅保存摘要，供 Controller 访问上游的 Worker 凭据需要可恢复保存。限制 Secret 读取权限，配置[静态加密](https://kubernetes.io/docs/concepts/configuration/secret/)并保护备份。关闭 `enterprise.enabled` 会停用入口和定时同步，保留已有记录与 Human。需要撤销权限时，应先下线服务、吊销密钥、撤销绑定与用户授权，再关闭功能。
+
+### 目录同步保护与存储容量（企业基础止血版）
+
+- 企业状态与会话文档的读写采用一致的 8 MiB 边界，超过限制即明确拒绝而非截断。已有超限文档不会自动截断/覆盖，需先备份并人工检查；大规模目录/会话仍需后续按实体拆分。
+- 企业对象存储要求支持真正原子的 If-Match / If-None-Match。无法提供严格条件写入的后端不会降级成“先读后无条件覆盖”；相关变更会失败并需调整存储方案。所有 Controller 必须同步升级，不能与旧版并行执行目录同步。
+- 传统企微同步、多源目录正式同步、同步源新增/修改/删除使用同一个持久协调保护。管理员可通过组织接口查看 `syncOperationKind`、`syncOperationStartedAt`；运行时竞争返回 409。预览仍然只读。
+- 如果进程退出或身份变更已经尝试后发生异常，保护可能继续保留。此时不要手工删除一个“看起来过期”的锁，也不要直接重复提交。Human CR、Matrix 和企业状态没有跨系统事务，自动过期抢占可让旧请求继续修改身份。
+- 恢复步骤：停止所有旧版和新版 Controller 的目录写入并确认在途身份请求已终止；备份 `enterprise/state.json`、相关会话记录和受影响的 Human CR，检查并核对实际 Matrix 身份状态以及预期组织架构；确认当前保护拥有者已经停止、变更已经核实后，在隔离副本验证仅清除 `syncOperation` 字段的恢复方案，再由管理员使用对象存储的严格条件写入针对已核验版本执行恢复。不要删除整个状态文档。重启后先预览核对，再明确批准需要的组织同步和人员停用。此版不会自动清除遗留锁或宣称部分身份事务已回滚。
+- Endpoint 按控制器实例计算的在途并发数不会因降低上限而清零。多副本使用全局统一配额时仍需配置相应策略；Endpoint 自身的全局并发上限及流式代理不包含在本轮修复范围。

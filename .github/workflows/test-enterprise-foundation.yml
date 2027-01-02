@@ -1,0 +1,25 @@
+name: Enterprise Foundation Verification
+on:
+  push:
+    branches: [fix/enterprise-foundation-20270102]
+    paths:
+      - 'agentteams-controller/**'
+      - '.github/workflows/test-enterprise-foundation.yml'
+permissions:
+  contents: read
+jobs:
+  controller:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agentteams-controller/go.mod
+          cache-dependency-path: agentteams-controller/go.sum
+      - name: Test enterprise and HTTP server
+        working-directory: agentteams-controller
+        run: go test -p 2 ./internal/enterprise ./internal/server
+      - name: Build controller
+        working-directory: agentteams-controller
+        run: go build -p 2 ./cmd/controller

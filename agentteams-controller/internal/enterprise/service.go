@@ -50,7 +50,6 @@ const (
 	ticketTTL          = 5 * time.Minute
 	loginStateTTL      = 10 * time.Minute
 	ticketCookieMaxAge = int(ticketTTL / time.Second)
-	stateCacheTTL      = 2 * time.Second
 )
 
 // Session is one enterprise Login session (browser) or derived API token.
@@ -158,12 +157,11 @@ type Service struct {
 
 	mu            sync.Mutex // guards in-memory sessions, tickets and login states
 	stateMu       sync.Mutex // serializes state load/modify/save operations
-	syncMu        sync.Mutex // serializes organization syncs (lock-free for request paths)
 	semMu         sync.Mutex // guards per-endpoint concurrency gates
-	semMap        map[string]chan struct{}
+	semMap        map[string]int
 	stateCacheMu  sync.RWMutex
 	stateCache    *State
-	stateCacheExp time.Time
+	stateCacheGen uint64
 	sessions      map[string]*Session // token -> session
 	byID          map[string]*Session // id -> session
 	tickets       map[string]*loginTicket
@@ -193,7 +191,7 @@ func NewService(cfg Config, store Store, k8s client.Client, namespace, controlle
 		Cloud:             mockCloudProvider{},
 		WorkerCounter:     counter,
 		AutoscaleExecutor: executor,
-		semMap:            map[string]chan struct{}{},
+		semMap:            map[string]int{},
 		sessions:          map[string]*Session{},
 		byID:              map[string]*Session{},
 		tickets:           map[string]*loginTicket{},
@@ -203,14 +201,23 @@ func NewService(cfg Config, store Store, k8s client.Client, namespace, controlle
 
 // ---------- State cache ----------
 
-// cachedState returns a read-only state snapshot backed by an in-process
-// short-TTL cache, so request paths (notably chat completions and endpoint
-// key authentication) do not hit object storage on every call. Callers must
-// not mutate the returned State. Write paths use store.Load under stateMu and
-// publish a fresh copy here after a successful Save.
+// cachedState checks the authoritative store version on every read, so an
+// endpoint key/policy revoked by another controller cannot remain usable for a
+// local TTL window. Versioned stores avoid downloading unchanged documents;
+// other implementations must read fresh. Cache write generations prevent an
+// overlapping miss from republishing a superseded local snapshot.
 func (s *Service) cachedState(ctx context.Context) (*State, error) {
+	versioned, ok := s.store.(versionedStore)
+	if !ok {
+		return s.store.Load(ctx)
+	}
+	version, err := versioned.Version(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.stateCacheMu.RLock()
-	if s.stateCache != nil && time.Now().Before(s.stateCacheExp) {
+	gen := s.stateCacheGen
+	if s.stateCache != nil && s.stateCache.etag == version {
 		st := s.stateCache
 		s.stateCacheMu.RUnlock()
 		return st, nil
@@ -221,19 +228,23 @@ func (s *Service) cachedState(ctx context.Context) (*State, error) {
 		return nil, err
 	}
 	s.stateCacheMu.Lock()
-	s.stateCache = cloneState(st)
-	s.stateCacheExp = time.Now().Add(stateCacheTTL)
+	if gen == s.stateCacheGen {
+		s.stateCache = cloneState(st)
+		s.stateCacheGen++
+	}
 	s.stateCacheMu.Unlock()
 	return st, nil
 }
 
-// updateStateCache publishes an immutable copy of state as the cached
-// snapshot. Callers may keep mutating state safely afterwards.
+// updateStateCache publishes only a body bound to its own store version.
 func (s *Service) updateStateCache(state *State) {
-	cp := cloneState(state)
+	var cp *State
+	if state != nil && (!state.persisted || state.etag != "") {
+		cp = cloneState(state)
+	}
 	s.stateCacheMu.Lock()
 	s.stateCache = cp
-	s.stateCacheExp = time.Now().Add(stateCacheTTL)
+	s.stateCacheGen++
 	s.stateCacheMu.Unlock()
 }
 
@@ -418,7 +429,14 @@ func (s *Service) IssueAPITokenContext(ctx context.Context, caller *authpkg.Call
 		level = 1
 	}
 	humanBound := false
-	if parent := s.sessionByTokenContext(ctx, rawToken); parent != nil {
+	parent := s.sessionByTokenContext(ctx, rawToken)
+	if strings.HasPrefix(rawToken, "ates_") && parent == nil {
+		return nil, errorf(http.StatusUnauthorized, "父会话已失效")
+	}
+	if parent != nil {
+		if parent.UserName != caller.Username {
+			return nil, errorf(http.StatusForbidden, "会话身份不匹配")
+		}
 		parentID = parent.ID
 		displayName = parent.DisplayName
 		matrixUserID = parent.MatrixUserID
@@ -449,7 +467,18 @@ func (s *Service) IssueAPITokenContext(ctx context.Context, caller *authpkg.Call
 	}
 	if s.SessionStore != nil {
 		if err := s.mutateSessionDoc(ctx, func(doc *SessionDoc) (bool, error) {
-			doc.cleanup(now)
+			doc.cleanup(time.Now())
+			// A CAS retry after revocation must never mint an independent
+			// token. Validate the parent against the exact document we mutate.
+			if parentID != "" {
+				current := doc.byToken(rawToken)
+				if current == nil || current.ID != parentID || !time.Now().Before(current.Expires) {
+					return false, errorf(http.StatusUnauthorized, "父会话已失效")
+				}
+			}
+			if !time.Now().Before(session.Expires) {
+				return false, errorf(http.StatusUnauthorized, "会话已失效")
+			}
 			doc.Sessions = append(doc.Sessions, session)
 			return true, nil
 		}); err != nil {
@@ -459,7 +488,16 @@ func (s *Service) IssueAPITokenContext(ctx context.Context, caller *authpkg.Call
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.cleanupLocked(now)
+	s.cleanupLocked(time.Now())
+	if parentID != "" {
+		current := s.sessions[rawToken]
+		if current == nil || current.ID != parentID || !time.Now().Before(current.Expires) {
+			return nil, errorf(http.StatusUnauthorized, "父会话已失效")
+		}
+	}
+	if !time.Now().Before(session.Expires) {
+		return nil, errorf(http.StatusUnauthorized, "会话已失效")
+	}
 	s.issueSessionLocked(session)
 	return session, nil
 }
@@ -483,12 +521,18 @@ func (s *Service) callerHumanBound(ctx context.Context, caller *authpkg.CallerId
 
 // ListSessions returns all active sessions.
 func (s *Service) ListSessions() []SessionView {
+	views, _ := s.ListSessionsContext(context.Background())
+	return views
+}
+
+// ListSessionsContext preserves storage failures for HTTP and autoscaling.
+func (s *Service) ListSessionsContext(ctx context.Context) ([]SessionView, error) {
 	now := time.Now()
 	var views []SessionView
 	if s.SessionStore != nil {
-		doc, err := s.loadSessionDoc(context.Background())
+		doc, err := s.loadSessionDoc(ctx)
 		if err != nil {
-			return []SessionView{}
+			return nil, errorf(http.StatusServiceUnavailable, "会话存储不可读：%v", err)
 		}
 		for _, sess := range doc.Sessions {
 			if sess == nil || !now.Before(sess.Expires) {
@@ -497,7 +541,7 @@ func (s *Service) ListSessions() []SessionView {
 			views = append(views, sessionViewOf(sess))
 		}
 		sortSessionViewsSort(views)
-		return views
+		return views, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -512,7 +556,7 @@ func (s *Service) ListSessions() []SessionView {
 		}
 		return out[i].ID < out[j].ID
 	})
-	return out
+	return out, nil
 }
 
 func sessionViewOf(sess *Session) SessionView {
@@ -539,9 +583,14 @@ func sortSessionViewsSort(out []SessionView) {
 // RevokeSession removes a session and any API tokens derived from it
 // (transitively across chained derivations).
 func (s *Service) RevokeSession(id string) bool {
+	revoked, _ := s.RevokeSessionContext(context.Background(), id)
+	return revoked
+}
+
+func (s *Service) RevokeSessionContext(ctx context.Context, id string) (bool, error) {
 	if s.SessionStore != nil {
 		revoked := false
-		err := s.mutateSessionDoc(context.Background(), func(doc *SessionDoc) (bool, error) {
+		err := s.mutateSessionDoc(ctx, func(doc *SessionDoc) (bool, error) {
 			now := time.Now()
 			doc.cleanup(now)
 			found := false
@@ -559,14 +608,14 @@ func (s *Service) RevokeSession(id string) bool {
 			return true, nil
 		})
 		if err != nil {
-			return false
+			return false, errorf(http.StatusServiceUnavailable, "撤销会话存储不可用：%v", err)
 		}
-		return revoked
+		return revoked, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cleanupLocked(time.Now())
-	return s.revokeSessionLocked(id)
+	return s.revokeSessionLocked(id), nil
 }
 
 // revokeSessionLocked removes id and every session whose ParentID chain
@@ -596,12 +645,17 @@ func (s *Service) revokeSessionLocked(id string) bool {
 
 // Logout revokes the enterprise session that owns rawToken.
 func (s *Service) Logout(rawToken string) bool {
+	revoked, _ := s.LogoutContext(context.Background(), rawToken)
+	return revoked
+}
+
+func (s *Service) LogoutContext(ctx context.Context, rawToken string) (bool, error) {
 	if !strings.HasPrefix(rawToken, "ates_") {
-		return false
+		return false, nil
 	}
 	if s.SessionStore != nil {
 		revoked := false
-		err := s.mutateSessionDoc(context.Background(), func(doc *SessionDoc) (bool, error) {
+		err := s.mutateSessionDoc(ctx, func(doc *SessionDoc) (bool, error) {
 			now := time.Now()
 			doc.cleanup(now)
 			sess := doc.byToken(rawToken)
@@ -613,18 +667,18 @@ func (s *Service) Logout(rawToken string) bool {
 			return true, nil
 		})
 		if err != nil {
-			return false
+			return false, errorf(http.StatusServiceUnavailable, "注销会话存储不可用：%v", err)
 		}
-		return revoked
+		return revoked, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cleanupLocked(time.Now())
 	sess := s.sessions[rawToken]
 	if sess == nil {
-		return false
+		return false, nil
 	}
-	return s.revokeSessionLocked(sess.ID)
+	return s.revokeSessionLocked(sess.ID), nil
 }
 
 // ---------- Authentication ----------
@@ -721,13 +775,12 @@ func (s *Service) identityForSession(ctx context.Context, sess *Session) (*authp
 
 // revokeSessionsForUser removes every session (browser and derived API
 // tokens) owned by the given Human CR name.
-func (s *Service) revokeSessionsForUser(userName string) {
+func (s *Service) revokeSessionsForUser(ctx context.Context, userName string) error {
 	if userName == "" {
-		return
+		return nil
 	}
 	if s.SessionStore != nil {
-		ctx := context.Background()
-		err := s.mutateSessionDoc(ctx, func(doc *SessionDoc) (bool, error) {
+		return s.mutateSessionDoc(ctx, func(doc *SessionDoc) (bool, error) {
 			doc.cleanup(time.Now())
 			seed := map[string]bool{}
 			for _, sess := range doc.Sessions {
@@ -741,10 +794,6 @@ func (s *Service) revokeSessionsForUser(userName string) {
 			doc.removeSessions(doc.descendants(seed))
 			return true, nil
 		})
-		if err != nil {
-			log.Printf("[enterprise] revoke sessions for %q failed: %v", userName, err)
-		}
-		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -770,6 +819,7 @@ func (s *Service) revokeSessionsForUser(userName string) {
 			delete(s.byID, sess.ID)
 		}
 	}
+	return nil
 }
 
 // MatrixSession resolves a live enterprise session for the Matrix proxy and

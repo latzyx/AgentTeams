@@ -536,7 +536,11 @@ func (s *Service) EvaluateAutoscale(ctx context.Context) (*AutoscaleStatus, erro
 }
 
 func (s *Service) autoscaleStatus(ctx context.Context, state *State) (*AutoscaleStatus, error) {
-	activeSessions := len(s.ListSessions())
+	sessions, err := s.ListSessionsContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	activeSessions := len(sessions)
 	activeRequests := int(s.activeRequests.Load())
 	policy := state.Autoscale
 	metrics := AutoscaleMetrics{ActiveSessions: activeSessions, ActiveRequests: activeRequests}

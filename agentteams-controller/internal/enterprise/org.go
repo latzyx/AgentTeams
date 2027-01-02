@@ -26,7 +26,7 @@ func (s *Service) Organization(ctx context.Context) (*Organization, error) {
 	if state.Incomplete && len(state.PendingRules) > 0 {
 		rules = state.PendingRules
 	}
-	return &Organization{
+	org := &Organization{
 		Departments:  state.Departments,
 		Members:      state.Members,
 		Rules:        nonNilRules(rules),
@@ -34,7 +34,12 @@ func (s *Service) Organization(ctx context.Context) (*Organization, error) {
 		PendingRules: state.PendingRules,
 		SyncNotice:   state.SyncNotice,
 		SyncedAt:     state.SyncedAt,
-	}, nil
+	}
+	if state.SyncOperation != nil {
+		org.SyncOperationKind = state.SyncOperation.Kind
+		org.SyncOperationStartedAt = state.SyncOperation.StartedAt
+	}
+	return org, nil
 }
 
 // Preview computes the organization diff for the supplied rules without
@@ -56,12 +61,16 @@ func (s *Service) Preview(ctx context.Context, rules *[]Rule) (*Plan, error) {
 // Sync validates the preview revision and applies the plan to Human CRs.
 // Directory reads and K8s CR writes happen outside stateMu; only the short
 // state-document load/merge/save sections hold stateMu. Concurrent sync
-// requests are serialized by syncMu so two plans cannot apply CR writes and
-// final state saves interleaved.
-func (s *Service) Sync(ctx context.Context, revision string, rules *[]Rule, confirmOffboarding bool) (*Plan, error) {
-	s.syncMu.Lock()
-	defer s.syncMu.Unlock()
-	snapshot, err := s.cachedState(ctx)
+// mutations are serialized by the shared durable guard, including across
+// controller replicas.
+func (s *Service) Sync(ctx context.Context, revision string, rules *[]Rule, confirmOffboarding bool) (_ *Plan, outErr error) {
+	owner, err := s.acquireSyncGuard(ctx, "organization")
+	if err != nil {
+		return nil, err
+	}
+	attempted := false
+	defer s.finishIdentitySync(ctx, owner, &attempted, &outErr)
+	snapshot, err := s.store.Load(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -87,10 +96,37 @@ func (s *Service) Sync(ctx context.Context, revision string, rules *[]Rule, conf
 		s.stateMu.Unlock()
 		return nil, err
 	}
+	if err := checkSyncOwner(state, owner); err != nil {
+		s.stateMu.Unlock()
+		return nil, err
+	}
 	if state.Revision != snapshot.Revision {
 		s.stateMu.Unlock()
 		return nil, errorf(http.StatusConflict, "组织架构已变化，请重新预览")
 	}
+	// Validate the eventual snapshot before changing identity resources.
+	proposed := cloneState(state)
+	proposed.Departments = mergeLegacyDepartments(state, plan.Departments)
+	memberCopy := append([]Member(nil), members...)
+	for i := range memberCopy {
+		if memberCopy[i].Active {
+			memberCopy[i].Phase = "Active"
+		} else {
+			memberCopy[i].Phase = "Suspended"
+		}
+	}
+	proposed.Members = mergeLegacyMembers(state, memberCopy)
+	proposed.Rules = effectiveRules
+	proposed.SyncedAt = time.Now().UTC().Format(time.RFC3339)
+	proposed.Revision = plan.Revision
+	proposed.Incomplete = false
+	proposed.PendingRules = nil
+	proposed.SyncNotice = ""
+	if err := checkStateCapacity(proposed); err != nil {
+		s.stateMu.Unlock()
+		return nil, err
+	}
+
 	state.Incomplete = true
 	state.PendingRules = effectiveRules
 	state.SyncNotice = ""
@@ -101,9 +137,10 @@ func (s *Service) Sync(ctx context.Context, revision string, rules *[]Rule, conf
 	s.stateMu.Unlock()
 
 	// External I/O (K8s Human CR create/update/delete) outside stateMu.
+	attempted = s.client != nil && len(plan.Changes) > 0
 	if err := s.applyPlan(ctx, plan); err != nil {
 		s.stateMu.Lock()
-		if latest, loadErr := s.store.Load(ctx); loadErr == nil {
+		if latest, loadErr := s.store.Load(ctx); loadErr == nil && checkSyncOwner(latest, owner) == nil {
 			latest.Incomplete = true
 			latest.PendingRules = effectiveRules
 			latest.SyncNotice = "上次同步尚未完成：" + err.Error()
@@ -115,7 +152,9 @@ func (s *Service) Sync(ctx context.Context, revision string, rules *[]Rule, conf
 	// Offboarded/suspended members lose every existing session immediately.
 	for _, change := range plan.Changes {
 		if !change.After.Active && change.After.Human != "" {
-			s.revokeSessionsForUser(change.After.Human)
+			if err := s.revokeSessionsForUser(ctx, change.After.Human); err != nil {
+				return nil, errorf(http.StatusServiceUnavailable, "停用会话失败：%v", err)
+			}
 		}
 	}
 	for i := range members {
@@ -129,6 +168,9 @@ func (s *Service) Sync(ctx context.Context, revision string, rules *[]Rule, conf
 	defer s.stateMu.Unlock()
 	state, err = s.store.Load(ctx)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkSyncOwner(state, owner); err != nil {
 		return nil, err
 	}
 	if state.Revision != snapshot.Revision {

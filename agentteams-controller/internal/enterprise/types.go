@@ -43,6 +43,9 @@ type Organization struct {
 	PendingRules []Rule       `json:"pendingRules,omitempty"`
 	SyncNotice   string       `json:"syncNotice,omitempty"`
 	SyncedAt     string       `json:"syncedAt,omitempty"`
+	// Owner token stays private; admins may see the operation for recovery.
+	SyncOperationKind      string `json:"syncOperationKind,omitempty"`
+	SyncOperationStartedAt string `json:"syncOperationStartedAt,omitempty"`
 }
 
 // Change is one member transition in a sync preview.
@@ -153,22 +156,25 @@ type AutoscalePolicy struct {
 
 // State is the persisted enterprise state document.
 type State struct {
-	Revision     string               `json:"revision,omitempty"`
-	Departments  []Department         `json:"departments"`
-	Members      []Member             `json:"members"`
-	Rules        []Rule               `json:"rules"`
-	PendingRules []Rule               `json:"pendingRules,omitempty"`
-	Incomplete   bool                 `json:"incomplete,omitempty"`
-	SyncNotice   string               `json:"syncNotice,omitempty"`
-	SyncedAt     string               `json:"syncedAt,omitempty"`
-	Policies     []ToolPolicy         `json:"policies,omitempty"`
-	Endpoints    map[string]*Endpoint `json:"endpoints,omitempty"`
-	VPCCounter   int                  `json:"vpcCounter,omitempty"`
-	VPCs         []VPC                `json:"vpcs,omitempty"`
-	RemoteAgents []RemoteAgent        `json:"remoteAgents,omitempty"`
-	Images       []CustomImage        `json:"images,omitempty"`
-	Autoscale    AutoscalePolicy      `json:"autoscale"`
-	AgentShares  []AgentShare         `json:"agentShares,omitempty"`
+	// SyncOperation is a durable, non-expiring coordination guard shared by
+	// all controllers. An interrupted owner must be recovered by an operator.
+	SyncOperation *SyncOperationState  `json:"syncOperation,omitempty"`
+	Revision      string               `json:"revision,omitempty"`
+	Departments   []Department         `json:"departments"`
+	Members       []Member             `json:"members"`
+	Rules         []Rule               `json:"rules"`
+	PendingRules  []Rule               `json:"pendingRules,omitempty"`
+	Incomplete    bool                 `json:"incomplete,omitempty"`
+	SyncNotice    string               `json:"syncNotice,omitempty"`
+	SyncedAt      string               `json:"syncedAt,omitempty"`
+	Policies      []ToolPolicy         `json:"policies,omitempty"`
+	Endpoints     map[string]*Endpoint `json:"endpoints,omitempty"`
+	VPCCounter    int                  `json:"vpcCounter,omitempty"`
+	VPCs          []VPC                `json:"vpcs,omitempty"`
+	RemoteAgents  []RemoteAgent        `json:"remoteAgents,omitempty"`
+	Images        []CustomImage        `json:"images,omitempty"`
+	Autoscale     AutoscalePolicy      `json:"autoscale"`
+	AgentShares   []AgentShare         `json:"agentShares,omitempty"`
 
 	// Multi-source directory sync configuration and run history. Credentials
 	// live in SecretStore, never in the state document.
@@ -184,6 +190,13 @@ type State struct {
 	// time. Save creates a missing document with an If-None-Match write so
 	// two replicas cannot both initialize state.
 	persisted bool
+}
+
+// SyncOperationState is stored only in the coordination document.
+type SyncOperationState struct {
+	Owner     string `json:"owner"`
+	Kind      string `json:"kind"`
+	StartedAt string `json:"startedAt"`
 }
 
 // Agent sharing kinds and permissions. Enterprise agents can be shared with
@@ -226,9 +239,9 @@ type Resources struct {
 	// DeployTargets holds only remote/managed deployment targets and
 	// MCPServers lists MCP server names separately, avoiding the implicit
 	// mixed-name contract of Targets (kept for dashboard compatibility).
-	DeployTargets       map[string]string     `json:"deployTargets"`
-	MCPServers          []string              `json:"mcpServers"`
-	WeCom               bool                  `json:"wecom"`
+	DeployTargets map[string]string `json:"deployTargets"`
+	MCPServers    []string          `json:"mcpServers"`
+	WeCom         bool              `json:"wecom"`
 	// SyncSources counts configured multi-source directory sync sources so
 	// the dashboard can enable the organization page without WeCom.
 	SyncSources         int                   `json:"syncSources"`

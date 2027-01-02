@@ -1,6 +1,7 @@
 package enterprise
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"sync"
 
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss"
@@ -27,6 +29,48 @@ type Store interface {
 	Save(ctx context.Context, state *State) error
 }
 
+// Versioned stores can validate an authorization cache without downloading the document.
+// The empty version denotes a missing document, never an existing unversioned object.
+type versionedStore interface {
+	Version(context.Context) (string, error)
+}
+
+// All enterprise writes must fail closed if the backend cannot perform atomic
+// conditional writes. The regular MinIO If-Match method can degrade to check-then-put.
+type strictDocumentWriter interface {
+	PutObjectIfMatchStrict(context.Context, string, []byte, string) error
+	PutObjectIfNoneMatchStrict(context.Context, string, []byte) error
+}
+
+func writeEnterpriseDocument(ctx context.Context, sc oss.StorageClient, key string, raw []byte, etag string) error {
+	strict, ok := sc.(strictDocumentWriter)
+	if !ok {
+		return oss.ErrConditionalUnsupported
+	}
+	if etag == "" {
+		return strict.PutObjectIfNoneMatchStrict(ctx, key, raw)
+	}
+	return strict.PutObjectIfMatchStrict(ctx, key, raw, etag)
+}
+
+func checkDocumentSize(size int64) error {
+	if size > maxStateDocSize {
+		return errorf(http.StatusRequestEntityTooLarge, "企业存储文档超过 8 MiB 上限，未写入变更")
+	}
+	return nil
+}
+
+func readEnterpriseDocument(r io.Reader) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, maxStateDocSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if err := checkDocumentSize(int64(len(raw))); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
 // OSSStore keeps the single state document at enterprise/state.json.
 //
 // Load records the object's ETag on the returned State and Save writes it
@@ -38,6 +82,23 @@ type OSSStore struct {
 	OSS oss.StorageClient
 }
 
+func (s *OSSStore) Version(ctx context.Context) (string, error) {
+	meta, err := s.OSS.StatMeta(ctx, stateKey)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if meta.ETag == "" {
+		return "", errorf(http.StatusServiceUnavailable, "企业状态存储未提供版本标识")
+	}
+	if err := checkDocumentSize(meta.Size); err != nil {
+		return "", err
+	}
+	return meta.ETag, nil
+}
+
 func (s *OSSStore) Load(ctx context.Context) (*State, error) {
 	var lastErr error
 	for attempt := 0; attempt < stateLoadRetries; attempt++ {
@@ -47,6 +108,12 @@ func (s *OSSStore) Load(ctx context.Context) (*State, error) {
 				return newState(), nil
 			}
 			return nil, err
+		}
+		if err := checkDocumentSize(meta.Size); err != nil {
+			return nil, err
+		}
+		if meta.ETag == "" {
+			return nil, errorf(http.StatusServiceUnavailable, "企业状态存储未提供版本标识")
 		}
 		raw, err := s.readBound(ctx, meta.ETag)
 		if err != nil {
@@ -78,11 +145,7 @@ func (s *OSSStore) readBound(ctx context.Context, etag string) ([]byte, error) {
 			return nil, err
 		}
 		defer rc.Close()
-		raw, err := io.ReadAll(io.LimitReader(rc, maxStateDocSize))
-		if err != nil {
-			return nil, err
-		}
-		return raw, nil
+		return readEnterpriseDocument(rc)
 	}
 	raw, err := s.OSS.GetObject(ctx, stateKey)
 	if err != nil {
@@ -95,6 +158,9 @@ func (s *OSSStore) readBound(ctx context.Context, etag string) ([]byte, error) {
 	if meta.ETag != etag {
 		return nil, oss.ErrPreconditionFailed
 	}
+	if err := checkDocumentSize(int64(len(raw))); err != nil {
+		return nil, err
+	}
 	return raw, nil
 }
 
@@ -106,15 +172,15 @@ func (s *OSSStore) Save(ctx context.Context, state *State) error {
 	if err != nil {
 		return err
 	}
-	var perr error
+	if err := checkDocumentSize(int64(len(raw))); err != nil {
+		return err
+	}
 	if state.persisted {
 		if state.etag == "" {
 			return errorf(http.StatusInternalServerError, "企业状态存储未提供版本标识，无法安全并发更新")
 		}
-		perr = s.OSS.PutObjectIfMatch(ctx, stateKey, raw, state.etag)
-	} else {
-		perr = s.OSS.PutObjectIfAbsent(ctx, stateKey, raw)
 	}
+	perr := writeEnterpriseDocument(ctx, s.OSS, stateKey, raw, state.etag)
 	if perr != nil {
 		switch {
 		case errors.Is(perr, oss.ErrPreconditionFailed):
@@ -125,11 +191,16 @@ func (s *OSSStore) Save(ctx context.Context, state *State) error {
 		return perr
 	}
 	state.persisted = true
-	if meta, err := s.OSS.StatMeta(ctx, stateKey); err == nil {
-		state.etag = meta.ETag
-	} else {
+	// Never bind our old body to another replica's post-write ETag. For
+	// single-part MD5 stores this is cheap; otherwise verify the bound body.
+	state.etag = ""
+	if meta, err := s.OSS.StatMeta(ctx, stateKey); err == nil && meta.ETag != "" {
 		sum := md5.Sum(raw)
-		state.etag = hex.EncodeToString(sum[:])
+		if meta.ETag == hex.EncodeToString(sum[:]) {
+			state.etag = meta.ETag
+		} else if written, err := s.readBound(ctx, meta.ETag); err == nil && bytes.Equal(raw, written) {
+			state.etag = meta.ETag
+		}
 	}
 	return nil
 }
@@ -137,34 +208,64 @@ func (s *OSSStore) Save(ctx context.Context, state *State) error {
 // MemoryStore keeps state in memory. Safe for tests and for a controller
 // running without object storage.
 type MemoryStore struct {
-	mu   sync.Mutex
-	data []byte
+	mu      sync.Mutex
+	data    []byte
+	version uint64
 }
 
 func NewMemoryStore() *MemoryStore { return &MemoryStore{} }
+
+func (s *MemoryStore) versionLocked() string {
+	if len(s.data) == 0 {
+		return ""
+	}
+	return strconv.FormatUint(s.version, 10)
+}
+
+func (s *MemoryStore) Version(_ context.Context) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.versionLocked(), nil
+}
 
 func (s *MemoryStore) Load(_ context.Context) (*State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := newState()
 	if len(s.data) > 0 {
+		if err := checkDocumentSize(int64(len(s.data))); err != nil {
+			return nil, err
+		}
 		if err := json.Unmarshal(s.data, state); err != nil {
 			return nil, err
 		}
 		state.persisted = true
+		state.etag = s.versionLocked()
 	}
 	state.ensure()
 	return state, nil
 }
 
 func (s *MemoryStore) Save(_ context.Context, state *State) error {
+	if state == nil {
+		return errorf(http.StatusInternalServerError, "企业状态为空")
+	}
 	raw, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
+	if err := checkDocumentSize(int64(len(raw))); err != nil {
+		return err
+	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if state.etag != s.versionLocked() {
+		return errorf(http.StatusConflict, "企业状态已被并发修改，请刷新后重试")
+	}
 	s.data = raw
-	s.mu.Unlock()
+	s.version++
+	state.persisted = true
+	state.etag = s.versionLocked()
 	return nil
 }
 

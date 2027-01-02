@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"strconv"
 	"sync"
@@ -132,13 +131,19 @@ func (s *OSSSessionStore) Load(ctx context.Context) (*SessionDoc, string, error)
 		}
 		return nil, "", err
 	}
+	if err := checkDocumentSize(meta.Size); err != nil {
+		return nil, "", err
+	}
+	if meta.ETag == "" {
+		return nil, "", errors.New("session storage missing ETag")
+	}
 	var raw []byte
 	if rr, ok := s.OSS.(oss.RangeReader); ok {
 		rc, err := rr.OpenRange(ctx, sessionStateKey, 0, -1, meta.ETag)
 		if err != nil {
 			return nil, "", err
 		}
-		raw, err = io.ReadAll(io.LimitReader(rc, maxStateDocSize))
+		raw, err = readEnterpriseDocument(rc)
 		rc.Close()
 		if err != nil {
 			return nil, "", err
@@ -156,6 +161,9 @@ func (s *OSSSessionStore) Load(ctx context.Context) (*SessionDoc, string, error)
 			return nil, "", errSessionConflict
 		}
 	}
+	if err := checkDocumentSize(int64(len(raw))); err != nil {
+		return nil, "", err
+	}
 	doc := newSessionDoc()
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, doc); err != nil {
@@ -170,15 +178,17 @@ func (s *OSSSessionStore) Save(ctx context.Context, doc *SessionDoc, etag string
 	if s.OSS == nil {
 		return errors.New("session storage unavailable")
 	}
+	if doc == nil {
+		return errors.New("nil session document")
+	}
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		return err
 	}
-	if etag == "" {
-		err = s.OSS.PutObjectIfAbsent(ctx, sessionStateKey, raw)
-	} else {
-		err = s.OSS.PutObjectIfMatch(ctx, sessionStateKey, raw, etag)
+	if err := checkDocumentSize(int64(len(raw))); err != nil {
+		return err
 	}
+	err = writeEnterpriseDocument(ctx, s.OSS, sessionStateKey, raw, etag)
 	if err != nil {
 		if errors.Is(err, oss.ErrPreconditionFailed) {
 			return errSessionConflict
@@ -202,6 +212,9 @@ func NewMemorySessionStore() *MemorySessionStore { return &MemorySessionStore{} 
 func (s *MemorySessionStore) loadLocked() (string, *SessionDoc, error) {
 	doc := newSessionDoc()
 	if len(s.data) > 0 {
+		if err := checkDocumentSize(int64(len(s.data))); err != nil {
+			return "", nil, err
+		}
 		if err := json.Unmarshal(s.data, doc); err != nil {
 			return "", nil, err
 		}
@@ -218,8 +231,14 @@ func (s *MemorySessionStore) Load(_ context.Context) (*SessionDoc, string, error
 }
 
 func (s *MemorySessionStore) Save(_ context.Context, doc *SessionDoc, etag string) error {
+	if doc == nil {
+		return errors.New("nil session document")
+	}
 	raw, err := json.Marshal(doc)
 	if err != nil {
+		return err
+	}
+	if err := checkDocumentSize(int64(len(raw))); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -242,6 +261,9 @@ func (s *Service) mutateSessionDoc(ctx context.Context, fn func(doc *SessionDoc)
 	for attempt := 0; attempt < 5; attempt++ {
 		doc, etag, err := s.SessionStore.Load(ctx)
 		if err != nil {
+			if errors.Is(err, errSessionConflict) || errors.Is(err, oss.ErrPreconditionFailed) {
+				continue
+			}
 			return err
 		}
 		doc.ensure()
